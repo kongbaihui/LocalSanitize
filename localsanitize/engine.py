@@ -12,6 +12,7 @@ import stat
 import tempfile
 
 from .field_rules import CREDENTIALS, structured_span, text_spans, worksheet_labels
+from .endpoints import network_spans
 from .markup import markup_hits, pieces, readable_text, supports_markup
 
 
@@ -204,6 +205,8 @@ def detect(doc, words=(), *, ocr=False):
         for pattern, reason in ((EMAIL, "邮箱"), (PEM, "私钥块")):
             for match in pattern.finditer(value):
                 add(hits, *match.span(), reason)
+        for start, end, reason in network_spans(value):
+            add(hits, start, end, reason)
         label = field if doc.suffix == ".json" else columns.get(field, "")
         labeled = structured_span(label, value)
         if labeled:

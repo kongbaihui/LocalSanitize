@@ -3,8 +3,13 @@
 import re
 import unicodedata
 
+from .endpoints import valid_port, valid_service
+
 
 ALIASES = {
+    "端口": ("端口", "端口号", "监听端口", "服务端口", "port", "server_port", "listen_port", "ssh_port", "db_port"),
+    "服务地址": ("内网地址", "内网网址", "内部地址", "服务地址", "主机名", "目标节点", "hostname",
+                 "internal_url", "service_url", "endpoint"),
     "账号": ("账号", "帐号", "账户", "用户名", "登录名", "登录账号", "登录帐号", "登录账户", "用户账号", "用户帐号", "微信号", "QQ号",
              "username", "user_name", "login_id", "account", "account_id"),
     "密码": ("密码", "口令", "登录密码", "初始密码", "账户密码", "password", "passwd", "pwd", "db_password"),
@@ -64,10 +69,14 @@ _WIDTH = str.maketrans({n: n - 0xfee0 for n in range(0xff10, 0xff1a)} | {0xff0d:
 
 
 def valid_value(kind, value):
+    if kind == "端口":
+        return valid_port(value)
     if not value or value in ABSENT:
         return False
     if value.startswith(("请输入", "请填写", "请选择")):
         return False
+    if kind == "服务地址":
+        return valid_service(value)
     if kind in CREDENTIALS and re.fullmatch(r"\$\{[\w.:-]+\}|\{\{[^{}]+\}\}", value):
         return False
     if kind not in CREDENTIALS and (value.casefold() in ("null", "none", "n/a") or re.fullmatch(r"[-—*_•]+", value)):
@@ -109,6 +118,11 @@ def line_spans(line, allow_loose, suffix):
             start, end = quoted.span(quoted.lastindex)
             consumed = quoted.end()
         else:
+            if kind == "端口":
+                port = re.match(r"[0-9]{1,5}(?![a-zA-Z0-9_.-])", line[start:])
+                if port and valid_port(port[0]):
+                    yield start, start + port.end(), kind
+                continue
             single_value = (i == 0 and kind in CREDENTIALS and suffix in CONFIG_FILES
                             and line[:label.start()].strip() in ("", "export"))
             has_next = i + 1 < len(labels) and not single_value
