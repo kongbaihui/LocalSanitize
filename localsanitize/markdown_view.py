@@ -111,6 +111,7 @@ class ReadingView(HTMLParser):
     def write(self, text, tags=()):
         if not text:
             return
+        text = text.replace("\x00", "*")
         if self.cell is not None:
             self.cell.append(text)
         elif self.row is None:

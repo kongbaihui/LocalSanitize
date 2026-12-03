@@ -251,6 +251,16 @@ def detect(doc, words=(), *, ocr=False):
     return {key: merged(hits) for key, hits in matches.items()}
 
 
+def mask_middle(value):
+    """Keep a small identifying edge while concealing at least one character."""
+    if len(value) <= 1 or PEM.search(value):
+        return "****"
+    if len(value) == 2:
+        return value[:1] + "****"
+    edge = 2 if len(value) >= 7 else 1
+    return value[:edge] + "****" + value[-edge:]
+
+
 def replacement_runs(value, hits, replacement):
     """Yield both versions of each unchanged or selected span for preview and export."""
     cursor = 0

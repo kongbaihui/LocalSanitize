@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from . import markdown_view, ui
-from .engine import replacement_runs
+from .engine import mask_middle, replacement_runs
 
 
 def highlight_rendered(left, right):
@@ -127,8 +127,14 @@ class TextComparison:
             try:
                 if self.format.get() == "Markdown 预览":
                     content = "".join(run[i] for run in runs)
+                    formatted = content
+                    if i and owner.replacement is mask_middle:
+                        # NUL is excluded from reviewable input. Protect generated stars
+                        # from Markdown emphasis and horizontal-rule parsing in this view.
+                        formatted = "".join(new.replace("*", "\x00") if changed else new
+                                            for _, new, changed in runs)
                     try:
-                        markdown_view.render(view, content, html_source=owner.document.suffix in (".html", ".htm"))
+                        markdown_view.render(view, formatted, html_source=owner.document.suffix in (".html", ".htm"))
                     except (AssertionError, ValueError):
                         view.delete("1.0", "end")
                         view.insert("end", "标记无法解析，以下为源码。\n\n" + content)

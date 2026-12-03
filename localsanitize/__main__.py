@@ -8,7 +8,7 @@ from tkinter import filedialog, messagebox, ttk
 from . import ui
 
 from .engine import (Document, Hit, ReviewError, TEXT_SUFFIXES, detect, export, literal_occurrences,
-                     merged, output_directory, read_utf8, replace)
+                     mask_middle, merged, output_directory, read_utf8, replace)
 from .media import EXTENSIONS, open_pages
 from .batch import Aliases, Batch
 from .entities import entities
@@ -214,7 +214,7 @@ class ReviewWindow:
     def replacement(self):
         if self.strategy.get() == "一致替换":
             return self.batch.aliases if self.batch else self.aliases
-        return "[已遮除]" if self.strategy.get() == "掩码" else ""
+        return mask_middle if self.strategy.get() == "掩码" else ""
 
     def selected(self, key):
         return [hit for hit in self.hits[key] if (key, hit) not in self.kept]
