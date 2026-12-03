@@ -4,6 +4,8 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from . import ui
+
 from .engine import Document, Hit, ReviewError, TEXT_SUFFIXES, detect, export, merged, output_directory, read_utf8, replace
 from .media import EXTENSIONS, open_pages
 from .batch import Aliases, Batch
@@ -16,8 +18,7 @@ class ReviewWindow:
     def __init__(self, root):
         self.root = root
         root.title("LocalSanitize · 本地脱敏")
-        root.geometry("980x680")
-        root.minsize(760, 540)
+        ui.window_size(root, 980, 680)
         self.batch = None
         self.active = None
         self.aliases = Aliases()
@@ -27,84 +28,178 @@ class ReviewWindow:
         self.keys = []
         self.mode = tk.StringVar(value="原文")
         self.strategy = tk.StringVar(value="掩码")
-        self.status = tk.StringVar(value="打开文件开始复核，也可以一次选择多个文件建立批次。")
+        self.status = tk.StringVar()
+        ui.style_window(root)
+        root.columnconfigure(1, weight=1)
+        root.rowconfigure(2, weight=1)
 
-        self.sidebar = ttk.Frame(root, padding=(12, 16, 4, 12))
-        ttk.Label(self.sidebar, text="批次文件", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
-        self.queue = tk.Listbox(self.sidebar, width=25, exportselection=False)
+        bar = ttk.Frame(root, padding=(20, 10))
+        bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ui.wordmark(bar)
+        ttk.Frame(bar, width=1, height=19, style="Rule.TFrame").pack(side="left", padx=13)
+        ttk.Label(bar, text="本地脱敏", style="Quiet.TLabel").pack(side="left")
+        self.file_actions = ttk.Frame(bar)
+        ttk.Button(self.file_actions, text="打开文件", command=self.open_file).pack(side="left")
+        ttk.Button(self.file_actions, text="批量打开", command=self.start_batch).pack(side="left", padx=(6, 0))
+        self.save_button = ttk.Button(self.file_actions, text="复检并导出", command=self.save, style="Primary.TButton")
+        ttk.Frame(root, height=1, style="Rule.TFrame").grid(row=1, column=0, columnspan=2, sticky="ew")
+
+        self.sidebar = ttk.Frame(root, padding=(14, 18, 0, 12))
+        ttk.Label(self.sidebar, text="批次文件", style="Title.TLabel").pack(anchor="w")
+        self.queue = tk.Listbox(self.sidebar, width=19, exportselection=False, relief="flat",
+                                highlightthickness=1, highlightbackground=ui.LINE, highlightcolor=ui.GREEN)
         self.queue.pack(fill="both", expand=True, pady=8)
         self.queue.bind("<Return>", lambda _: self.choose_item())
         self.queue.bind("<Double-Button-1>", lambda _: self.choose_item())
-        for text, action in (("打开 / 重试所选文件", self.choose_item), ("跳过当前文件", self.skip),
-                             ("保存摘要…", self.report), ("结束批次", self.end_batch)):
-            ttk.Button(self.sidebar, text=text, command=action).pack(fill="x", pady=2)
-        frame = self.frame = ttk.Frame(root, padding=14)
-        frame.pack(fill="both", expand=True)
-        bar = ttk.Frame(frame)
-        bar.pack(fill="x")
-        ttk.Button(bar, text="打开文件…", command=self.open_file).pack(side="left")
-        ttk.Button(bar, text="打开批次…", command=self.start_batch).pack(side="left", padx=(4,0))
-        tools = ttk.Frame(frame)
-        self.file_label = ttk.Label(frame, text="文件复核", font=("Microsoft YaHei UI", 15, "bold"))
-        self.file_label.pack(anchor="w", pady=(14, 6))
-        tools.pack(fill="x")
-        self.actions = []
-        for label, action in (("导入词典…", self.load_words), ("识别中文实体", self.tag_entities)):
-            button = ttk.Button(tools, text=label, command=action)
-            button.pack(side="left", padx=(0,4))
-            self.actions.append(button)
-        ttk.Label(tools, text="处理方式").pack(side="left", padx=(10, 4))
-        strategy = ttk.Combobox(tools, textvariable=self.strategy, values=("掩码", "删除", "一致替换"), state="readonly", width=9)
-        strategy.pack(side="left")
+        for label, action in (("打开或重试", self.choose_item), ("跳过当前文件", self.skip),
+                              ("保存摘要", self.report), ("结束批次", self.end_batch)):
+            ttk.Button(self.sidebar, text=label, command=action).pack(fill="x", pady=2)
+
+        self.frame = ttk.Frame(root, padding=(18, 12))
+        self.frame.grid(row=2, column=1, sticky="nsew")
+        self.frame.rowconfigure(0, weight=1)
+        self.frame.columnconfigure(0, weight=1)
+        self.build_welcome()
+        self.build_workspace()
+
+        footer = ttk.Frame(root, padding=(18, 6))
+        footer.grid(row=3, column=0, columnspan=2, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        status = ttk.Label(footer, textvariable=self.status, style="Quiet.TLabel", anchor="w")
+        status.grid(row=0, column=0, sticky="ew", padx=(0, 12))
+        status.bind("<Configure>", lambda event: status.configure(wraplength=max(1, event.width)))
+        ttk.Label(footer, text="本机处理  ·  原件只读", style="Quiet.TLabel").grid(row=0, column=1)
+        root.bind("<Control-o>", lambda _: self.open_file())
+        self.refresh()
+        self.first_open.focus_set()
+
+    def build_welcome(self):
+        self.welcome = ttk.Frame(self.frame)
+        card = tk.Frame(self.welcome, background=ui.WHITE, highlightbackground=ui.LINE, highlightthickness=1)
+        card.place(relx=.5, rely=.48, anchor="center")
+        inside = ttk.Frame(card, style="Surface.TFrame", padding=(32, 32))
+        inside.pack(fill="x")
+        self.illustration = ui.document_illustration(inside)
+        copy = ttk.Frame(inside, style="Surface.TFrame")
+        copy.pack(side="left", fill="x", expand=True)
+        self.welcome_title = ttk.Label(copy, text="开始文件复核", style="Title.Surface.TLabel")
+        self.welcome_title.pack(anchor="w")
+        self.welcome_note = ttk.Label(copy, style="Note.Surface.TLabel", wraplength=355, justify="left")
+        self.welcome_note.pack(anchor="w", pady=(7, 18))
+        self.open_choices = ttk.Frame(copy, style="Surface.TFrame")
+        self.first_open = ttk.Button(self.open_choices, text="打开文件", style="Hero.Primary.TButton", command=self.open_file)
+        self.first_open.pack(side="left")
+        ttk.Button(self.open_choices, text="批量打开", command=self.start_batch).pack(side="left", padx=(8, 0))
+        ttk.Frame(card, height=1, style="Rule.TFrame").pack(fill="x")
+        formats = ttk.Frame(card, style="Surface.TFrame", padding=(32, 12))
+        formats.pack(fill="x")
+        ttk.Label(formats, text="支持格式", style="Note.Surface.TLabel").pack(side="left", padx=(0, 16))
+        ttk.Label(formats, text="文本与配置  /  Word、Excel  /  PDF  /  图像", style="Surface.TLabel").pack(side="left")
+
+        scale = ui.display_scale(self.welcome)
+        def resize(event):
+            width = min(round(836 * scale), max(1, event.width - 32))
+            card.place_configure(width=width)
+            if width >= 680 * scale:
+                self.illustration.pack(side="right", padx=(18, 0))
+            else:
+                self.illustration.pack_forget()
+        self.welcome.bind("<Configure>", resize)
+
+    def build_workspace(self):
+        self.workspace = ttk.Frame(self.frame)
+        self.workspace.columnconfigure(0, weight=1)
+        self.workspace.rowconfigure(1, weight=1)
+        title = ttk.Frame(self.workspace)
+        title.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        title.columnconfigure(0, weight=1)
+        self.file_label = ttk.Label(title, style="Title.TLabel", anchor="w", width=1)
+        self.file_label.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        ttk.Label(title, text="处理方式", style="Quiet.TLabel").grid(row=0, column=1, padx=(0, 6))
+        strategy = ttk.Combobox(title, textvariable=self.strategy, values=("掩码", "删除", "一致替换"),
+                                state="readonly", width=8)
+        strategy.grid(row=0, column=2)
         strategy.bind("<<ComboboxSelected>>", lambda _: self.refresh())
-        save = ttk.Button(bar, text="复检并导出…", command=self.save)
-        save.pack(side="right")
-        self.actions.append(save)
 
-        selector = ttk.Frame(frame)
-        selector.pack(fill="x", pady=(14, 4))
-        ttk.Label(selector, text="字段").pack(side="left")
-        self.field = ttk.Combobox(selector, state="readonly")
-        self.field.pack(side="left", fill="x", expand=True, padx=6)
-        self.field.bind("<<ComboboxSelected>>", lambda _: self.refresh())
+        body = ttk.Frame(self.workspace)
+        body.grid(row=1, column=0, sticky="nsew")
+        editor = ttk.Frame(body, padding=12, style="Surface.TFrame")
+        editor.columnconfigure(0, weight=1)
+        editor.rowconfigure(2, weight=1)
+        tabs = ttk.Frame(editor, style="Surface.TFrame")
+        tabs.grid(row=0, column=0, columnspan=2, sticky="ew")
         for label in ("原文", "副本预览"):
-            ttk.Radiobutton(selector, text=label, variable=self.mode, value=label, command=self.refresh).pack(side="left")
-
-        content = ttk.Frame(frame)
-        content.pack(fill="both", expand=True)
-        self.source = tk.Text(content, height=10, wrap="char", exportselection=False, undo=False, state="disabled",
-                              font=("Microsoft YaHei UI", 11), padx=12, pady=10)
-        self.source.tag_configure("marked", background="#ffe2a6", foreground="#222222")
-        scroll = ttk.Scrollbar(content, command=self.source.yview)
+            ttk.Radiobutton(tabs, text=label, variable=self.mode, value=label, style="Tab.Toolbutton",
+                            command=self.refresh).pack(side="left")
+        self.mark_button = ttk.Button(tabs, text="补选文字", command=self.mark_selection)
+        self.mark_button.pack(side="right")
+        self.selector = ttk.Frame(editor, style="Surface.TFrame")
+        self.selector.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Label(self.selector, text="字段", style="Note.Surface.TLabel").pack(side="left", padx=(0, 8))
+        self.field = ttk.Combobox(self.selector, state="readonly", width=8)
+        self.field.pack(side="left", fill="x", expand=True)
+        self.field.bind("<<ComboboxSelected>>", lambda _: self.refresh())
+        self.source = tk.Text(editor, width=1, height=2, wrap="char", exportselection=False, undo=False,
+                              state="disabled", font=(ui.BODY, 11), foreground=ui.INK, background=ui.WHITE,
+                              selectbackground=ui.GREEN, selectforeground=ui.WHITE, relief="flat",
+                              highlightthickness=1, highlightbackground=ui.LINE, highlightcolor=ui.GREEN,
+                              padx=10, pady=8, spacing3=4)
+        self.source.tag_configure("marked", background=ui.MARK, foreground=ui.INK)
+        scroll = ttk.Scrollbar(editor, command=self.source.yview)
         self.source.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.source.pack(side="left", fill="both", expand=True)
-        self.empty = ttk.Frame(content, padding=18)
-        ttk.Label(self.empty, text="选择待复核文件", font=("Microsoft YaHei UI", 14, "bold")).pack()
-        ttk.Label(self.empty, text="支持文本、Office、PDF 和图像").pack(pady=(4, 12))
-        ttk.Button(self.empty, text="选择文件…", command=self.open_file).pack()
+        self.source.grid(row=2, column=0, sticky="nsew", pady=(10, 0))
+        scroll.grid(row=2, column=1, sticky="ns", pady=(10, 0))
 
-        review = ttk.Frame(frame)
-        review.pack(fill="x", pady=(8, 4))
-        ttk.Label(review, text="当前字段命中").pack(side="left")
-        for label, action in (("补选原文选区", self.mark_selection), ("切换处理 / 保留", self.toggle)):
-            button = ttk.Button(review, text=label, command=action)
-            button.pack(side="right", padx=(4,0))
-            self.actions.append(button)
-        table = ttk.Frame(frame)
-        table.pack(fill="x")
-        self.rows = ttk.Treeview(table, columns=("decision", "reason", "offset"), show="headings", height=6)
-        for col, title in (("decision", "决定"), ("reason", "识别依据"), ("offset", "字符位置（从 1 起）")):
-            self.rows.heading(col, text=title)
-            self.rows.column(col, width=140)
+        results = ttk.Frame(body, style="Surface.TFrame", padding=12)
+        results.columnconfigure(0, weight=1)
+        results.rowconfigure(1, weight=1)
+        top = ttk.Frame(results, style="Surface.TFrame")
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        self.result_title = ttk.Label(top, text="识别结果", style="Section.Surface.TLabel")
+        self.result_title.pack(side="left")
+        self.toggle_button = ttk.Button(top, text="保留所选", command=self.toggle)
+        self.toggle_button.pack(side="right")
+
+        table = self.table = ttk.Frame(results, style="Surface.TFrame")
+        table.grid(row=1, column=0, sticky="nsew")
+        self.rows = ttk.Treeview(table, columns=("decision", "reason", "offset"), show="headings", height=3)
+        for col, label, width in (("decision", "决定", 52), ("reason", "识别依据", 98), ("offset", "字符位置", 72)):
+            self.rows.heading(col, text=label, anchor="w")
+            self.rows.column(col, width=width, minwidth=40, anchor="w")
         row_scroll = ttk.Scrollbar(table, command=self.rows.yview)
         self.rows.configure(yscrollcommand=row_scroll.set)
         row_scroll.pack(side="right", fill="y")
-        self.rows.pack(side="left", fill="x", expand=True)
+        self.rows.pack(side="left", fill="both", expand=True)
         self.rows.bind("<<TreeviewSelect>>", self.locate)
-        ttk.Label(frame, textvariable=self.status, wraplength=610).pack(anchor="w", pady=(8, 0))
-        root.bind("<Control-o>", lambda _: self.open_file())
-        self.refresh()
+        self.no_hits = ttk.Label(results, text="当前字段未检出敏感项", style="Note.Surface.TLabel", anchor="center")
+        tools = ttk.Frame(results, style="Surface.TFrame")
+        tools.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        ttk.Button(tools, text="导入词典", command=self.load_words).pack(side="left")
+        ttk.Button(tools, text="识别中文实体", command=self.tag_entities).pack(side="left", padx=(6, 0))
+
+        wide_layout = None
+        scale = ui.display_scale(body)
+        def arrange(event):
+            nonlocal wide_layout
+            wide = event.width >= 790 * scale
+            if wide == wide_layout:
+                return
+            wide_layout = wide
+            body.columnconfigure(0, weight=3 if wide else 1)
+            body.columnconfigure(1, weight=1 if wide else 0)
+            body.rowconfigure(0, weight=3)
+            body.rowconfigure(1, weight=0 if wide else 1)
+            editor.grid(row=0, column=0, sticky="nsew", padx=(0, 10 if wide else 0))
+            results.grid(row=0 if wide else 1, column=1 if wide else 0, sticky="nsew",
+                         pady=(0 if wide else 8, 0))
+            if wide:
+                tools.pack_forget()
+                tools.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+            else:
+                tools.grid_remove()
+                tools.pack(in_=top, side="right", padx=(4, 8))
+            self.rows.configure(height=3 if wide else 2)
+        body.bind("<Configure>", arrange)
 
     @property
     def key(self):
@@ -133,7 +228,7 @@ class ReviewWindow:
         self.keys = []
         self.field.set("")
         self.field.configure(values=())
-        self.file_label.configure(text="文件复核")
+        self.file_label.configure(text="")
         self.refresh()
 
     def open_path(self, path):
@@ -150,7 +245,7 @@ class ReviewWindow:
         self.hits = detect(document)
         self.document = document
         self.keys = list(document.fields)
-        self.file_label.configure(text=f"正在复核原件 · {Path(path).name}")
+        self.file_label.configure(text=Path(path).name)
         self.field.configure(values=[f"{i}. {key}" for i, key in enumerate(self.keys, 1)])
         if self.keys:
             self.field.current(0)
@@ -171,7 +266,7 @@ class ReviewWindow:
         if not paths or (self.batch and not self.end_batch()):
             return
         self.batch = Batch(paths)
-        self.sidebar.pack(side="left", fill="y", before=self.frame)
+        self.sidebar.grid(row=2, column=0, sticky="ns")
         self.activate(0)
 
     def sync_queue(self):
@@ -246,7 +341,7 @@ class ReviewWindow:
         self.batch = self.active = None
         self.clear_document()
         self.queue.delete(0, "end")
-        self.sidebar.pack_forget()
+        self.sidebar.grid_remove()
         self.status.set("批次已结束。")
         return True
 
@@ -282,12 +377,31 @@ class ReviewWindow:
 
     def refresh(self):
         key = self.key
-        for button in self.actions:
-            button.state(["disabled" if self.document is None else "!disabled"])
-        if self.document is None:
-            self.empty.place(relx=0.5, rely=0.5, anchor="center")
+        if self.document is not None or self.batch:
+            self.file_actions.pack(side="right")
         else:
-            self.empty.place_forget()
+            self.file_actions.pack_forget()
+        if self.document is not None:
+            self.welcome.grid_remove()
+            self.workspace.grid(row=0, column=0, sticky="nsew")
+            self.save_button.pack(side="left", padx=(10, 0))
+        else:
+            self.workspace.grid_remove()
+            self.save_button.pack_forget()
+            self.welcome.grid(row=0, column=0, sticky="nsew")
+            if self.batch:
+                self.welcome_title.configure(text="批次复核")
+                self.welcome_note.configure(text="从左侧选择文件继续复核，也可以保存批次摘要。")
+                self.open_choices.pack_forget()
+            else:
+                self.welcome_title.configure(text="开始文件复核")
+                self.welcome_note.configure(text="检查文件中的敏感信息，确认后导出脱敏副本。")
+                self.open_choices.pack(anchor="w")
+        if self.document is not None and (self.document.suffix in (".json", ".xlsx") or len(self.keys) > 1):
+            self.selector.grid()
+        else:
+            self.selector.grid_remove()
+        self.mark_button.state(["!disabled" if key is not None and self.mode.get() == "原文" else "disabled"])
         self.rows.delete(*self.rows.get_children())
         self.source.configure(state="normal")
         self.source.delete("1.0", "end")
@@ -307,22 +421,42 @@ class ReviewWindow:
                 decision = "保留" if (key, hit) in self.kept else "处理"
                 self.rows.insert("", "end", iid=str(i), values=(decision, hit.reason, f"{hit.start + 1}–{hit.end}"))
         self.source.configure(state="disabled")
+        hits = self.hits.get(key, ())
+        self.result_title.configure(text=f"识别结果 · {len(hits)} 处")
+        if hits:
+            self.no_hits.grid_remove()
+            self.table.grid()
+        else:
+            self.table.grid_remove()
+            self.no_hits.configure(text="当前字段未检出敏感项" if key is not None else "文件没有可复核的字段")
+            self.no_hits.grid(row=1, column=0, sticky="nsew")
+        self.update_toggle_button()
         if self.document is not None:
             count = sum(map(len, self.hits.values()))
-            self.status.set(f"共 {len(self.keys)} 个字段，待处理 {count - len(self.kept)} 处，保留 {len(self.kept)} 处。"
-                            "请人工检查漏检内容。" + ("JSON 字段名仅供查看。" if self.document.suffix == ".json" else ""))
+            self.status.set(f"全文待处理 {count - len(self.kept)} 处，保留 {len(self.kept)} 处。请核对是否有遗漏。"
+                            + ("JSON 字段名只读。" if self.document.suffix == ".json" else ""))
+
+    def update_toggle_button(self):
+        decisions = {(self.key, self.hits[self.key][int(row)]) in self.kept for row in self.rows.selection()}
+        label = "改为处理" if decisions == {True} else "切换决定" if len(decisions) > 1 else "保留所选"
+        self.toggle_button.configure(text=label)
+        self.toggle_button.state(["!disabled" if decisions else "disabled"])
 
     def locate(self, _event):
+        self.update_toggle_button()
         rows = self.rows.selection()
         if rows and self.key is not None and self.mode.get() == "原文":
             hit = self.hits[self.key][int(rows[0])]
             self.source.see(f"1.0 + {hit.start} chars")
 
     def toggle(self):
-        for row in self.rows.selection():
+        selected = self.rows.selection()
+        for row in selected:
             item = (self.key, self.hits[self.key][int(row)])
             self.kept.symmetric_difference_update((item,))
         self.refresh()
+        self.rows.selection_set(selected)
+        self.update_toggle_button()
 
     def mark_selection(self):
         if self.key is None or self.mode.get() != "原文" or not self.source.tag_ranges("sel"):

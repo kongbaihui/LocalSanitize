@@ -4,7 +4,7 @@ from math import ceil, floor
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import ocr
+from . import ocr, ui
 from .engine import ReviewError, read_utf8
 from .media import Region, export_pages
 
@@ -16,9 +16,9 @@ class PageReview:
         self.source, self.pages, self.on_saved = source, pages, on_saved
         self.on_failed, self.on_cancelled = on_failed, on_cancelled
         self.win = tk.Toplevel(parent)
+        self.win.configure(background=ui.PAPER)
         self.win.title(f"逐页复核 · {source.name}")
-        self.win.geometry("1000x680")
-        self.win.minsize(760, 530)
+        ui.window_size(self.win, 1000, 680)
         self.win.transient(parent)
         self.win.grab_set()
         self.words = ()
@@ -40,16 +40,18 @@ class PageReview:
         zoom = ttk.Combobox(bar, state="readonly", width=9, values=("适合窗口", "100%", "200%"), textvariable=self.zoom)
         zoom.pack(side="left", padx=5)
         zoom.bind("<<ComboboxSelected>>", lambda _: self.draw())
-        ttk.Checkbutton(bar, text="副本预览", variable=self.preview, command=self.draw).pack(side="left")
-        ttk.Button(bar, text="复检并导出…", command=self.save).pack(side="right")
+        for label, preview in (("原图", False), ("副本预览", True)):
+            ttk.Radiobutton(bar, text=label, variable=self.preview, value=preview, style="Tab.Toolbutton",
+                            command=self.draw).pack(side="left")
+        ttk.Button(bar, text="复检并导出", command=self.save, style="Primary.TButton").pack(side="right")
         ttk.Button(bar, text="确认本页", command=self.confirm).pack(side="right", padx=5)
         body = ttk.Panedwindow(self.win, orient="horizontal")
         body.pack(fill="both", expand=True, padx=10)
         view = ttk.Frame(body)
-        side = ttk.Frame(body, padding=(10, 0, 0, 0))
+        side = ttk.Frame(body, style="Surface.TFrame", padding=12)
         body.add(view, weight=4)
         body.add(side, weight=1)
-        self.canvas = tk.Canvas(view, background="#dbe1e6", highlightthickness=0)
+        self.canvas = tk.Canvas(view, background="#e2e6dc", highlightthickness=0)
         self.canvas.grid(row=0, column=0, sticky="nsew")
         view.rowconfigure(0, weight=1)
         view.columnconfigure(0, weight=1)
@@ -62,7 +64,8 @@ class PageReview:
         self.canvas.bind("<ButtonPress-1>", self.start)
         self.canvas.bind("<B1-Motion>", self.motion)
         self.canvas.bind("<ButtonRelease-1>", self.finish)
-        ttk.Label(side, text="本页文字与选区", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", pady=(2, 8))
+        ttk.Label(side, text="本页选区", style="Section.Surface.TLabel").pack(anchor="w", pady=(0, 10))
+        ttk.Label(side, text="OCR 语言", style="Note.Surface.TLabel").pack(anchor="w", pady=(0, 4))
         installed = ocr.languages()
         langs = ttk.Combobox(side, values=installed, textvariable=self.language, state="readonly", width=16)
         langs.pack(fill="x")
@@ -72,21 +75,24 @@ class PageReview:
         ocr_button.pack(fill="x", pady=4)
         if not installed:
             ocr_button.state(["disabled"])
-            ttk.Label(side, text="缺少本地 OCR，可手工框选。").pack(anchor="w")
+            ttk.Label(side, text="缺少本地 OCR，可手工框选。", style="Note.Surface.TLabel").pack(anchor="w")
         ttk.Button(side, text="加载识别词典…", command=self.dictionary).pack(fill="x")
         ttk.Checkbutton(side, text="显示未命中的 OCR 文字", variable=self.show_all,
                         command=self.refresh).pack(anchor="w", pady=(5, 0))
         results = ttk.Frame(side)
         results.pack(fill="both", expand=True, pady=6)
-        self.listing = tk.Listbox(results, width=25, exportselection=False, selectmode="extended")
+        self.listing = tk.Listbox(results, width=25, exportselection=False, selectmode="extended",
+                                  relief="flat", highlightthickness=1, highlightbackground=ui.LINE, highlightcolor=ui.GREEN)
         scroll = ttk.Scrollbar(results, command=self.listing.yview)
         self.listing.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.listing.pack(side="left", fill="both", expand=True)
         self.listing.bind("<Double-Button-1>", lambda _: self.toggle())
         self.listing.bind("<space>", lambda _: self.toggle())
-        ttk.Button(side, text="切换遮除 / 保留", command=self.toggle).pack(fill="x")
-        ttk.Label(self.win, textvariable=self.status, wraplength=730, padding=10).pack(fill="x")
+        ttk.Button(side, text="切换遮除 / 保留", command=self.toggle).pack(side="bottom", fill="x", before=results)
+        status = ttk.Label(self.win, textvariable=self.status, style="Quiet.TLabel", padding=10)
+        status.pack(side="bottom", fill="x", before=body)
+        status.bind("<Configure>", lambda event: status.configure(wraplength=max(1, event.width - 20)))
         self.update_selector(0)
         self.refresh()
 
