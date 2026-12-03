@@ -14,6 +14,7 @@ from .batch import Aliases, Batch
 from .entities import entities
 
 FILE_TYPES = [("支持的文件", " ".join("*"+s for s in (*TEXT_SUFFIXES, ".json", ".docx", ".xlsx", *EXTENSIONS)))]
+MANUAL = "人工补选"
 
 
 class ReviewWindow:
@@ -26,6 +27,9 @@ class ReviewWindow:
         self.aliases = Aliases()
         self.document = None
         self.hits = {}
+        self.manual = {}  # Field -> {manual hit: addition number}, including multi-field additions.
+        self.addition = 0
+        self.row_hits = []
         self.kept = set()
         self.keys = []
         self.mode = tk.StringVar(value="原文")
@@ -73,6 +77,7 @@ class ReviewWindow:
         status.bind("<Configure>", lambda event: status.configure(wraplength=max(1, event.width)))
         ttk.Label(footer, text="本机处理  ·  原件只读", style="Quiet.TLabel").grid(row=0, column=1)
         root.bind("<Control-o>", lambda _: self.open_file())
+        root.bind("<Control-z>", self.undo_mark)
         self.refresh()
         self.first_open.focus_set()
 
@@ -137,6 +142,8 @@ class ReviewWindow:
                             command=self.refresh).pack(side="left")
         self.mark_button = ttk.Button(tabs, text="补选文字", command=self.mark_selection)
         self.mark_button.pack(side="right")
+        self.remove_button = ttk.Button(tabs, text="移除补选", command=self.remove_selected_marks)
+        self.remove_button.pack(side="right", padx=(0, 4))
         self.selector = ttk.Frame(editor, style="Surface.TFrame")
         self.selector.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Label(self.selector, text="字段", style="Note.Surface.TLabel").pack(side="left", padx=(0, 8))
@@ -175,6 +182,7 @@ class ReviewWindow:
         row_scroll.pack(side="right", fill="y")
         self.rows.pack(side="left", fill="both", expand=True)
         self.rows.bind("<<TreeviewSelect>>", self.locate)
+        self.rows.bind("<Delete>", self.remove_selected_marks)
         self.no_hits = ttk.Label(results, text="当前字段未检出敏感项", style="Note.Surface.TLabel", anchor="center")
         tools = ttk.Frame(results, style="Surface.TFrame")
         tools.grid(row=2, column=0, sticky="ew", pady=(10, 0))
@@ -217,7 +225,9 @@ class ReviewWindow:
         return mask_middle if self.strategy.get() == "掩码" else ""
 
     def selected(self, key):
-        return [hit for hit in self.hits[key] if (key, hit) not in self.kept]
+        # Decisions belong to individual candidates. Merge only the spans that
+        # actually go into the preview and export.
+        return merged(hit for hit in (*self.hits[key], *self.manual.get(key, ())) if (key, hit) not in self.kept)
 
     def compare(self):
         if self.comparison is None:
@@ -236,6 +246,8 @@ class ReviewWindow:
     def clear_document(self):
         self.document = None
         self.hits = {}
+        self.manual.clear()
+        self.addition = 0
         self.kept.clear()
         self.keys = []
         self.field.set("")
@@ -384,8 +396,8 @@ class ReviewWindow:
         self.add_hits(detect(self.document, words))
 
     def add_hits(self, candidates):
-        kept_spans = {(key, hit.start, hit.end) for key, hit in self.kept}
-        kept = set()
+        kept_spans = {(key, hit.start, hit.end) for key, hit in self.kept if hit.reason != MANUAL}
+        kept = {(key, hit) for key, hit in self.kept if hit.reason == MANUAL}
         for key in self.keys:
             self.hits[key] = merged(self.hits[key] + candidates[key])
             for hit in self.hits[key]:
@@ -422,6 +434,7 @@ class ReviewWindow:
             self.selector.grid_remove()
         self.mark_button.state(["!disabled" if key is not None and self.mode.get() == "原文" else "disabled"])
         self.rows.delete(*self.rows.get_children())
+        self.row_hits = sorted((*self.hits.get(key, ()), *self.manual.get(key, ())))
         self.source.configure(state="normal")
         self.source.delete("1.0", "end")
         if key is not None:
@@ -436,13 +449,12 @@ class ReviewWindow:
                 self.source.insert("end", value[cursor:], ())
             else:
                 self.source.insert("end", replace(value, selected, self.replacement))
-            for i, hit in enumerate(self.hits[key]):
+            for i, hit in enumerate(self.row_hits):
                 decision = "保留" if (key, hit) in self.kept else "处理"
                 self.rows.insert("", "end", iid=str(i), values=(decision, hit.reason, f"{hit.start + 1}–{hit.end}"))
         self.source.configure(state="disabled")
-        hits = self.hits.get(key, ())
-        self.result_title.configure(text=f"识别结果 · {len(hits)} 处")
-        if hits:
+        self.result_title.configure(text=f"识别结果 · {len(self.row_hits)} 项")
+        if self.row_hits:
             self.no_hits.grid_remove()
             self.table.grid()
         else:
@@ -453,12 +465,14 @@ class ReviewWindow:
         if self.comparison is not None:
             self.comparison.refresh()
         if self.document is not None:
-            count = sum(map(len, self.hits.values()))
-            self.status.set(f"全文待处理 {count - len(self.kept)} 处，保留 {len(self.kept)} 处。请核对是否有遗漏。"
+            count = sum(map(len, self.hits.values())) + sum(map(len, self.manual.values()))
+            self.status.set(f"全文待处理 {count - len(self.kept)} 项，保留 {len(self.kept)} 项。请核对是否有遗漏。"
                             + ("JSON 字段名只读。" if self.document.suffix == ".json" else ""))
 
     def update_toggle_button(self):
-        decisions = {(self.key, self.hits[self.key][int(row)]) in self.kept for row in self.rows.selection()}
+        hits = [self.row_hits[int(row)] for row in self.rows.selection()]
+        self.remove_button.state(["!disabled" if any(hit.reason == MANUAL for hit in hits) else "disabled"])
+        decisions = {(self.key, hit) in self.kept for hit in hits}
         label = "改为处理" if decisions == {True} else "切换决定" if len(decisions) > 1 else "保留所选"
         self.toggle_button.configure(text=label)
         self.toggle_button.state(["!disabled" if decisions else "disabled"])
@@ -467,13 +481,13 @@ class ReviewWindow:
         self.update_toggle_button()
         rows = self.rows.selection()
         if rows and self.key is not None and self.mode.get() == "原文":
-            hit = self.hits[self.key][int(rows[0])]
+            hit = self.row_hits[int(rows[0])]
             self.source.see(f"1.0 + {hit.start} chars")
 
     def toggle(self):
         selected = self.rows.selection()
         for row in selected:
-            item = (self.key, self.hits[self.key][int(row)])
+            item = (self.key, self.row_hits[int(row)])
             self.kept.symmetric_difference_update((item,))
         self.refresh()
         self.rows.selection_set(selected)
@@ -501,14 +515,45 @@ class ReviewWindow:
                 return
             if all_copies:
                 chosen = locations
-        additions = {}
+        group = self.addition + 1
+        added = 0
         for key, a, b in chosen:
-            additions.setdefault(key, []).append(Hit(a, b, "人工补选"))
-        self.kept = {(key, h) for key, h in self.kept
-                     if not any(a.start < h.end and h.start < a.end for a in additions.get(key, ()))}
-        for key, new_hits in additions.items():
-            self.hits[key] = merged(self.hits[key] + new_hits)
+            hit = Hit(a, b, MANUAL)
+            marks = self.manual.setdefault(key, {})
+            if hit not in marks:
+                marks[hit] = group
+                added += 1
+        if added:
+            self.addition = group
+        current = Hit(start, end, MANUAL)
         self.refresh()
+        row = str(self.row_hits.index(current))
+        self.rows.selection_set(row)
+        self.rows.see(row)
+        self.rows.focus_set()
+        self.update_toggle_button()
+        self.status.set(f"已补选 {added} 处。Ctrl+Z 可撤销本次补选。" if added else
+                        "此处已在补选列表中，可调整处理决定或移除。")
+
+    def remove_marks(self, items):
+        for key, hit in items:
+            del self.manual[key][hit]
+            self.kept.discard((key, hit))
+        self.refresh()
+
+    def remove_selected_marks(self, _event=None):
+        items = [(self.key, self.row_hits[int(row)]) for row in self.rows.selection()]
+        manual = [(key, hit) for key, hit in items if hit.reason == MANUAL]
+        if manual:
+            self.remove_marks(manual)
+        return "break"
+
+    def undo_mark(self, _event=None):
+        latest = max((group for marks in self.manual.values() for group in marks.values()), default=None)
+        if latest is not None:
+            self.remove_marks([(key, hit) for key, marks in self.manual.items()
+                               for hit, group in marks.items() if group == latest])
+        return "break"
 
     def save(self):
         if self.document is None:

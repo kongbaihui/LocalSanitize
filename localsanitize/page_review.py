@@ -92,6 +92,11 @@ class PageReview:
         self.listing.pack(side="left", fill="both", expand=True)
         self.listing.bind("<Double-Button-1>", lambda _: self.toggle())
         self.listing.bind("<space>", lambda _: self.toggle())
+        self.listing.bind("<<ListboxSelect>>", self.select_regions)
+        self.listing.bind("<Delete>", self.remove_selected_boxes)
+        self.win.bind("<Control-z>", self.undo_box)
+        self.remove_button = ttk.Button(side, text="移除手工框", command=self.remove_selected_boxes)
+        self.remove_button.pack(side="bottom", fill="x", before=results)
         ttk.Button(side, text="切换遮除 / 保留", command=self.toggle).pack(side="bottom", fill="x", before=results)
         status = ttk.Label(self.win, textvariable=self.status, style="Quiet.TLabel", padding=10)
         status.pack(side="bottom", fill="x", before=body)
@@ -117,6 +122,7 @@ class PageReview:
         self.ner_button.state(["!disabled" if self.page.text.strip() else "disabled"])
         self.update_selector(self.selector.current())
         self.listing.delete(0, "end")
+        self.remove_button.state(["disabled"])
         self.visible = [i for i,r in enumerate(self.page.regions) if r.candidate or self.show_all.get()]
         for i in self.visible:
             r = self.page.regions[i]
@@ -169,6 +175,10 @@ class PageReview:
                     x, y, r, b = region.box
                     self.canvas.create_rectangle(x*self.sx, y*self.sy, r*self.sx, b*self.sy,
                                                  outline="#ad4800", width=2, dash=(5, 2))
+            for index in self.listing.curselection():
+                x, y, r, b = self.page.regions[self.visible[index]].box
+                self.canvas.create_rectangle(x*self.sx, y*self.sy, r*self.sx, b*self.sy,
+                                             outline=ui.GREEN, width=3, tags="active_region")
 
     def scroll(self, horizontal, *args):
         (self.canvas.xview if horizontal else self.canvas.yview)(*args)
@@ -194,10 +204,52 @@ class PageReview:
         self.drag = None
         box = (max(0, floor(left/self.sx)), max(0, floor(top/self.sy)),
                min(self.page.image.width, ceil(right/self.sx)), min(self.page.image.height, ceil(bottom/self.sy)))
-        if box[2] > box[0] and box[3] > box[1]:
+        index = None
+        if left == right and top == bottom:
+            # Pick the most recently drawn manual box at the point of a click.
+            for i in reversed(range(len(self.page.regions))):
+                region = self.page.regions[i]
+                x0, y0, x1, y1 = region.box
+                if region.origin == "手工" and x0 <= left/self.sx < x1 and y0 <= top/self.sy < y1:
+                    index = i
+                    break
+        elif right > left and bottom > top and box[2] > box[0] and box[3] > box[1]:
+            index = len(self.page.regions)
             self.page.regions.append(Region(box, "手工选区"))
             self.page.reviewed = False
         self.refresh()
+        if index is not None:
+            row = self.visible.index(index)
+            self.listing.selection_set(row)
+            self.listing.see(row)
+            self.listing.focus_set()
+            self.select_regions()
+
+    def selected_boxes(self):
+        return [self.visible[i] for i in self.listing.curselection()
+                if self.page.regions[self.visible[i]].origin == "手工"]
+
+    def select_regions(self, _event=None):
+        self.remove_button.state(["!disabled" if self.selected_boxes() else "disabled"])
+        self.draw()
+
+    def remove_boxes(self, indices):
+        if indices:
+            for i in sorted(indices, reverse=True):
+                del self.page.regions[i]
+            self.page.reviewed = False
+            self.refresh()
+
+    def remove_selected_boxes(self, _event=None):
+        self.remove_boxes(self.selected_boxes())
+        return "break"
+
+    def undo_box(self, _event=None):
+        for i in reversed(range(len(self.page.regions))):
+            if self.page.regions[i].origin == "手工":
+                self.remove_boxes([i])
+                break
+        return "break"
 
     def dictionary(self):
         path = filedialog.askopenfilename(parent=self.win, filetypes=[("UTF-8 词典", "*.txt")])
