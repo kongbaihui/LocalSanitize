@@ -110,6 +110,8 @@ class PageReview:
             self.listing.insert("end", f"{decision}   {r.label}")
         scan = (f"OCR {self.page.language} 识别出 {sum(r.origin == 'OCR' for r in self.page.regions)} 个词，需人工核对"
                 if self.page.language else "本页未做 OCR")
+        if self.page.scan_failed:
+            scan = "本页 OCR 未完成，请重试或手工复核"
         if self.page.text:
             scan = "已扫描 PDF 文字层。" + scan
         self.status.set(f"{scan}。在原图拖动补选区域，检查签名、人脸及二维码后确认本页。")
@@ -193,8 +195,10 @@ class PageReview:
             return
         self.status.set("正在本机识别本页…")
         self.win.update_idletasks()
-        self.page.scan(self.language.get(), self.words)
-        self.refresh()
+        try:
+            self.page.scan(self.language.get(), self.words)
+        finally:
+            self.refresh()
 
     def toggle(self):
         for i in self.listing.curselection():
@@ -205,6 +209,10 @@ class PageReview:
         self.refresh()
 
     def confirm(self):
+        if self.page.scan_failed and not messagebox.askokcancel(
+            "确认人工复核", "本页 OCR 未完成。已用原图逐项核对并补选全部需遮除区域吗？", parent=self.win
+        ):
+            return
         self.page.reviewed = True
         for i, page in enumerate(self.pages):
             if not page.reviewed:
@@ -225,6 +233,7 @@ class PageReview:
             target = export_pages(self.source, self.pages, folder)
         except (OSError, ReviewError):
             self.on_failed()
+            self.status.set("副本未交付。请根据错误提示检查选区或输出目录，再次导出。")
             raise
         handled = sum(r.selected for p in self.pages for r in p.regions)
         kept = sum(not r.selected and r.candidate for p in self.pages for r in p.regions)

@@ -33,6 +33,7 @@ class Page:
     regions: list[Region] = field(default_factory=list)
     language: str = ""
     reviewed: bool = False
+    scan_failed: bool = False
     text: str = ""
     glyphs: list = field(default_factory=list)
 
@@ -51,6 +52,10 @@ class Page:
         self.reviewed = False
 
     def scan(self, language, words=()):
+        self.reviewed = False
+        self.scan_failed = True
+        self.language = ""
+        self.regions = [r for r in self.regions if r.origin != "OCR"]
         lines = ocr.recognize(self.image, language)
         regions = []
         for line in lines:
@@ -65,9 +70,9 @@ class Page:
                     cursor = end + len(separator)
             for word, terms in zip(line, labels):
                 regions.append(Region(word.box, word.text, bool(terms), tuple(dict.fromkeys(terms)), "OCR"))
-        self.regions = [r for r in self.regions if r.origin != "OCR"] + regions
+        self.regions.extend(regions)
         self.language = language
-        self.reviewed = False
+        self.scan_failed = False
 
     def preview(self):
         image = self.image.copy()
