@@ -1,12 +1,14 @@
 """Run the local review window with python -m localsanitize."""
 
 from pathlib import Path
+from itertools import islice
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from . import ui
 
-from .engine import Document, Hit, ReviewError, TEXT_SUFFIXES, detect, export, merged, output_directory, read_utf8, replace
+from .engine import (Document, Hit, ReviewError, TEXT_SUFFIXES, detect, export, literal_occurrences,
+                     merged, output_directory, read_utf8, replace)
 from .media import EXTENSIONS, open_pages
 from .batch import Aliases, Batch
 from .entities import entities
@@ -465,10 +467,28 @@ class ReviewWindow:
         end = min(len(self.source.get("1.0", "sel.last")), len(self.document.fields[self.key]))
         if end <= start:
             raise ReviewError("选区为空。")
-        hit = Hit(start, end, "人工补选")
-        key = self.key
-        self.kept.difference_update([(k, h) for k, h in self.kept if k == key and h.start < end and h.end > start])
-        self.hits[key] = merged([*self.hits[key], hit])
+        term = self.document.fields[self.key][start:end]
+        locations = list(islice(((k, a, b) for k, value in self.document.fields.items()
+                                 for a, b in literal_occurrences(value, term)), 5001))
+        chosen = [(self.key, start, end)]
+        if len(locations) > 5000:
+            if not messagebox.askokcancel("相同文字过多", "全文有超过 5000 处相同文字。只补选当前这一处吗？",
+                                          parent=self.root):
+                return
+        elif len(locations) > 1:
+            all_copies = messagebox.askyesnocancel("补选相同文字", f"当前文件有 {len(locations)} 处完全相同的文字。"
+                                                   "一起标为处理吗？选择“否”只补选当前一处。", parent=self.root)
+            if all_copies is None:
+                return
+            if all_copies:
+                chosen = locations
+        additions = {}
+        for key, a, b in chosen:
+            additions.setdefault(key, []).append(Hit(a, b, "人工补选"))
+        self.kept = {(key, h) for key, h in self.kept
+                     if not any(a.start < h.end and h.start < a.end for a in additions.get(key, ()))}
+        for key, new_hits in additions.items():
+            self.hits[key] = merged(self.hits[key] + new_hits)
         self.refresh()
 
     def save(self):

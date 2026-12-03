@@ -3,6 +3,7 @@
 import codecs
 import ctypes
 from dataclasses import dataclass
+from html import unescape
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,8 @@ import re
 import stat
 import tempfile
 
-from .field_rules import structured_span, text_spans, worksheet_labels
+from .field_rules import CREDENTIALS, structured_span, text_spans, worksheet_labels
+from .markup import markup_hits, pieces, readable_text, supports_markup
 
 
 class ReviewError(ValueError):
@@ -19,7 +21,7 @@ class ReviewError(ValueError):
 
 MAX_BYTES = 1024 * 1024
 TEXT_SUFFIXES = (".txt", ".log", ".py", ".js", ".ts", ".rs", ".c", ".cpp", ".cs", ".java",
-                 ".sh", ".ps1", ".env", ".ini", ".cfg", ".toml", ".yaml", ".yml", ".md")
+                 ".sh", ".ps1", ".env", ".ini", ".cfg", ".toml", ".yaml", ".yml", ".md", ".html", ".htm")
 # WinNT.h file attributes for cloud placeholders, absent from Python 3.13's stat.
 RECALL_ON_OPEN = 0x00040000
 RECALL_ON_DATA_ACCESS = 0x00400000
@@ -156,6 +158,28 @@ def merged(hits):
     return result
 
 
+def literal_occurrences(value, term):
+    if term:
+        start = value.find(term)
+        while start >= 0:
+            yield start, start + len(term)
+            start = value.find(term, start + 1)
+
+
+_TOKEN_START = re.compile(r"(?<![A-Za-z0-9_])(?=\S)")
+
+
+def repeated_credentials(value, prefixes):
+    for match in _TOKEN_START.finditer(value):
+        start = match.start()
+        for term in prefixes.get(value[start:start + 4], ()):
+            end = start + len(term)
+            if value.startswith(term, start) and not (end < len(value) and value[end].isascii()
+                                                       and (value[end].isalnum() or value[end] == "_")):
+                yield start, end
+                break
+
+
 def detect(doc, words=(), *, ocr=False):
     matches = {}
     words = tuple(dict.fromkeys(word for word in words if word))
@@ -164,32 +188,61 @@ def detect(doc, words=(), *, ocr=False):
     total = 0
     columns = worksheet_labels(doc.fields) if doc.suffix == ".xlsx" else {}
     structured = doc.suffix in (".json", ".xlsx")
+    secrets = set()
+    literals = {}
+
+    def add(hits, start, end, reason):
+        nonlocal total
+        total += 1
+        if total > 5000:
+            raise ReviewError("命中超过单次复核上限（5000 处），请缩小输入或词典。")
+        hits.append(Hit(start, end, reason))
+
     for field, value in doc.fields.items():
         hits = []
-        def add(start, end, reason):
-            nonlocal total
-            total += 1
-            if total > 5000:
-                raise ReviewError("命中超过单次复核上限（5000 处），请缩小输入或词典。")
-            hits.append(Hit(start, end, reason))
-
+        has_html = False
         for pattern, reason in ((EMAIL, "邮箱"), (PEM, "私钥块")):
             for match in pattern.finditer(value):
-                add(*match.span(), reason)
+                add(hits, *match.span(), reason)
         label = field if doc.suffix == ".json" else columns.get(field, "")
         labeled = structured_span(label, value)
         if labeled:
-            add(*labeled)
+            spans = [labeled]
+        elif not ocr and supports_markup(doc.suffix, value):
+            parts = pieces(value, doc.suffix)
+            has_html = any(p.role == "tag" for p in parts)
+            literals[field] = {(p.start, p.end): p.text for p in parts if p.role in ("literal", "style")}
+            spans = markup_hits(value, parts, doc.suffix, not structured)
         else:
-            for span in text_spans(value, allow_loose=not structured, suffix=doc.suffix, ocr=ocr):
-                add(*span)
+            spans = text_spans(value, allow_loose=not structured, suffix=doc.suffix, ocr=ocr)
+        for start, end, kind in spans:
+            add(hits, start, end, kind)
+            if kind in CREDENTIALS:
+                term = value[start:end]
+                if has_html:
+                    term = unescape(term)
+                secrets.add(literals.get(field, {}).get((start, end), term))
         for word in words:
-            start = value.find(word)
-            while start != -1:
-                add(start, start + len(word), "词典")
-                start = value.find(word, start + 1)
-        matches[field] = merged(hits)
-    return matches
+            for start, end in literal_occurrences(value, word):
+                add(hits, start, end, "词典")
+        matches[field] = hits
+    # Plain prose supplies less context than a bounded code literal. Only link
+    # distinctive values there, keeping short words and bare numbers reviewable.
+    prefixes = {}
+    for term in sorted(secrets, key=len, reverse=True):
+        if len(term) >= 6 and any(c.isalpha() for c in term) and not term.isalpha():
+            prefixes.setdefault(term[:4], []).append(term)
+    if secrets:
+        for field, hits in matches.items():
+            known = {(hit.start, hit.end) for hit in hits}
+            repeats = {bounds for bounds, term in literals.get(field, {}).items() if term in secrets}
+            if prefixes:
+                for bounds in repeated_credentials(doc.fields[field], prefixes):
+                    if bounds not in known and bounds not in repeats:
+                        add(hits, *bounds, "重复凭据")
+            for bounds in sorted(repeats - known):
+                add(hits, *bounds, "重复凭据")
+    return {key: merged(hits) for key, hits in matches.items()}
 
 
 def replace(value, hits, replacement):
@@ -211,10 +264,19 @@ def export(doc, selected, replacement, folder):
                for a,b in ((h.start,h.end), *h.parts)}
     if not removed and doc.layout is None:
         raise ReviewError("请先选择至少一处要处理的内容。")
+    markup_source = doc.suffix in (".html", ".htm") or any(
+        supports_markup(doc.suffix, v) and re.search(r"</?[A-Za-z][\w:-]*(?=[\s/>])", v)
+        for v in doc.fields.values())
+    readable_terms = {readable_text(v) for v in removed} - {"", "\x00"} if markup_source else set()
     def check_residue(fields):
         for index, (key, value) in enumerate(fields.items(), 1):
             if any(term in value or (doc.suffix == ".json" and term in key) for term in removed):
                 raise ReviewError(f"第 {index} 个字段仍有选中原值。请检查重复项、字段名和替换文本。")
+            if readable_terms:
+                visible = readable_text(value)
+                decoded_source = unescape(value)
+                if any(term in visible or term in decoded_source for term in readable_terms):
+                    raise ReviewError(f"第 {index} 个字段仍可读出已选原值。请检查字符实体、重复项和拆开的文字。")
 
     if doc.layout is not None:
         from .office import office_bytes, read_office

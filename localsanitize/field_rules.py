@@ -131,7 +131,7 @@ def line_spans(line, allow_loose, suffix):
                     if "$" in raw or "`" in raw:
                         continue
                 else:
-                    raw = re.split(r"[ \t]+(?:#|//)|[，；。]", raw, maxsplit=1)[0]
+                    raw = re.split(r"[ \t]+(?:#|//)|[，；。]|[（(](?=注意|说明|带句号|不带句号)", raw, maxsplit=1)[0]
             else:
                 raw = re.split(r"[,，;；。|#\t]", raw, maxsplit=1)[0]
                 if kind != "电话":
