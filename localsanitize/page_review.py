@@ -127,7 +127,8 @@ class PageReview:
         scan = (f"OCR {self.page.language} 识别出 {sum(r.origin == 'OCR' for r in self.page.regions)} 个词，需人工核对"
                 if self.page.language else "本页未做 OCR")
         if self.page.scan_failed:
-            scan = "本页 OCR 未完成，请重试或手工复核"
+            scan = ("本次 OCR 未完成，已保留上次的识别结果和选区" if self.page.language
+                    else "本页 OCR 未完成，请重试或手工复核")
         if self.page.text:
             scan = "已扫描 PDF 文字层。" + scan
         if any(r.partial_word and not r.decided for r in self.page.regions):

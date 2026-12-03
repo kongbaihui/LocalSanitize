@@ -1,5 +1,6 @@
 """Windows OCR reads pixels in memory and uses only installed language packs."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from math import ceil, cos, floor, radians, sin
 
@@ -21,6 +22,13 @@ def languages():
 
 
 def recognize(image, language):
+    # The Windows file and folder dialogs put the Tk thread in an STA. WinRT's
+    # blocking get() works on a fresh worker thread. Only plain Word values leave it.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        return worker.submit(_recognize, image, language).result()
+
+
+def _recognize(image, language):
     if language not in languages():
         raise ReviewError("缺少所选的本地 OCR 语言或组件。可逐页手工框选。")
     from winrt.windows.globalization import Language
@@ -30,16 +38,22 @@ def recognize(image, language):
 
     if max(image.size) > OcrEngine.max_image_dimension:
         raise ReviewError("本页尺寸超出系统 OCR 上限，请手工复核本页。")
+    stage = "创建识别引擎"
     try:
         engine = OcrEngine.try_create_from_language(Language(language))
+        if engine is None:
+            raise ReviewError("系统无法启用所选 OCR 语言，请检查本机语言组件。")
+        stage = "读取页面像素"
         with DataWriter() as writer:
             writer.write_bytes(image.convert("L").tobytes())
             with SoftwareBitmap.create_copy_from_buffer(
                 writer.detach_buffer(), BitmapPixelFormat.GRAY8, *image.size
             ) as bitmap:
+                stage = "识别页面文字"
                 result = engine.recognize_async(bitmap).get()
         # Windows OCR gives deskewed rectangles. Rotate each corner about the
         # original image center before calculating the enclosing pixel region.
+        stage = "定位文字选区"
         angle = radians(result.text_angle or 0)
         c, s = cos(angle), sin(angle)
         cx, cy = image.width / 2, image.height / 2
@@ -60,4 +74,6 @@ def recognize(image, language):
                 lines.append(words)
         return lines
     except (RuntimeError, OSError) as exc:
-        raise ReviewError("本页 OCR 失败，可重试或手工复核。") from exc
+        code = getattr(exc, "winerror", None)
+        detail = f"（0x{code & 0xffffffff:08X}）" if isinstance(code, int) else ""
+        raise ReviewError(f"Windows OCR 未能{stage}{detail}。可重试或手工复核本页。") from None

@@ -82,8 +82,6 @@ class Page:
     def scan(self, language, words=()):
         self.reviewed = False
         self.scan_failed = True
-        self.language = ""
-        self.regions = [r for r in self.regions if r.origin != "OCR"]
         lines = ocr.recognize(self.image, language)
         regions = []
         for line in (group for words_in_line in lines for group in ocr_fields(words_in_line)):
@@ -104,7 +102,7 @@ class Page:
             for word, terms, full in zip(line, labels, covered):
                 regions.append(Region(word.box, word.text, full, tuple(dict.fromkeys(terms)), "OCR",
                                       partial_word=bool(terms) and not full))
-        self.regions.extend(regions)
+        self.regions = [r for r in self.regions if r.origin != "OCR"] + regions
         self.language = language
         self.scan_failed = False
 
@@ -270,7 +268,10 @@ def export_pages(source, pages, folder):
                     start = page.text.find(term, start+1)
             # A value selected on one page can also occur on an unscanned page.
             for language in (scan_languages if terms else ([page.language] if page.language else [])):
-                lines = ocr.recognize(actual, language)
+                try:
+                    lines = ocr.recognize(actual, language)
+                except ReviewError as exc:
+                    raise ReviewError(f"第 {i} 页导出复检未完成。{exc}") from None
                 text = compact(" ".join(word.text for line in lines for word in line))
                 if any(term in text for term in terms):
                     raise ReviewError(f"第 {i} 页 OCR 复检仍有已选文字。")
