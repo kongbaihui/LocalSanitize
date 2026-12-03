@@ -1,7 +1,7 @@
 """Windows OCR reads pixels in memory and uses only installed language packs."""
 
 from dataclasses import dataclass
-from math import ceil, floor
+from math import ceil, cos, floor, radians, sin
 
 from .engine import ReviewError
 
@@ -38,17 +38,23 @@ def recognize(image, language):
                 writer.detach_buffer(), BitmapPixelFormat.GRAY8, *image.size
             ) as bitmap:
                 result = engine.recognize_async(bitmap).get()
-        # WinRT reports rectangles before the text-angle transform. For skewed
-        # scans the user must place boxes on the original pixels themselves.
-        if abs(result.text_angle or 0) > 1:
-            raise ReviewError("OCR 检测到倾斜文字，无法可靠定位，请手工框选本页。")
+        # Windows OCR gives deskewed rectangles. Rotate each corner about the
+        # original image center before calculating the enclosing pixel region.
+        angle = radians(result.text_angle or 0)
+        c, s = cos(angle), sin(angle)
+        cx, cy = image.width / 2, image.height / 2
         lines = []
         for line in result.lines:
             words = []
             for word in line.words:
                 r = word.bounding_rect
-                box = (max(0, floor(r.x) - 3), max(0, floor(r.y) - 3),
-                       min(image.width, ceil(r.x + r.width) + 3), min(image.height, ceil(r.y + r.height) + 3))
+                corners = [(cx + (x-cx)*c - (y-cy)*s, cy + (x-cx)*s + (y-cy)*c)
+                           for x in (r.x, r.x+r.width) for y in (r.y, r.y+r.height)]
+                xs, ys = zip(*corners)
+                box = (max(0, floor(min(xs)) - 3), max(0, floor(min(ys)) - 3),
+                       min(image.width, ceil(max(xs)) + 3), min(image.height, ceil(max(ys)) + 3))
+                if box[0] >= box[2] or box[1] >= box[3]:
+                    raise ReviewError("OCR 选区落在页外，请手工框选本页。")
                 words.append(Word(word.text, box))
             if words:
                 lines.append(words)

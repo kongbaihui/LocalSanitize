@@ -19,6 +19,7 @@ class Region:
     label: str
     selected: bool = True
     terms: tuple[str, ...] = ()
+    origin: str = "手工"
 
 
 @dataclass
@@ -27,6 +28,22 @@ class Page:
     regions: list[Region] = field(default_factory=list)
     language: str = ""
     reviewed: bool = False
+    text: str = ""
+    glyphs: list = field(default_factory=list)
+
+    def match_text(self, words=()):
+        hits = detect(Document({"正文": self.text}, ".txt", False), words)["正文"]
+        regions = []
+        for hit in hits:
+            boxes = [b for b in self.glyphs[hit.start:hit.end] if b]
+            if boxes:
+                box = (min(b[0] for b in boxes), min(b[1] for b in boxes),
+                       max(b[2] for b in boxes), max(b[3] for b in boxes))
+                term = self.text[hit.start:hit.end]
+                regions.append(Region(box, f"{hit.reason} · {term}", True, (term,), "文本层"))
+        known = {r.box for r in self.regions if r.origin == "文本层"}
+        self.regions.extend(r for r in regions if r.box not in known)
+        self.reviewed = False
 
     def scan(self, language, words=()):
         lines = ocr.recognize(self.image, language)
@@ -42,8 +59,8 @@ class Page:
                     labels[i].extend(text[h.start:h.end] for h in hits if h.start < end and h.end > cursor)
                     cursor = end + len(separator)
             for word, terms in zip(line, labels):
-                regions.append(Region(word.box, word.text, bool(terms), tuple(dict.fromkeys(terms))))
-        self.regions = [r for r in self.regions if r.label == "手工选区" and not r.terms] + regions
+                regions.append(Region(word.box, word.text, bool(terms), tuple(dict.fromkeys(terms)), "OCR"))
+        self.regions = [r for r in self.regions if r.origin != "OCR"] + regions
         self.language = language
         self.reviewed = False
 
@@ -65,17 +82,45 @@ def _budget(width, height, count, total):
     return total
 
 
-def _render_pdf(data, scale):
+def _render_pdf(data, scale, *, read_text=False):
     import pypdfium2 as pdfium
     pages = []
     total = 0
+    characters = 0
     with pdfium.PdfDocument(data) as pdf:
+        if pdfium.raw.FPDF_GetSecurityHandlerRevision(pdf) >= 0:
+            raise ReviewError("加密 PDF 无法完整复核，请选择未加密的本地副本。")
         for i in range(len(pdf)):
             with closing(pdf[i]) as page:
                 w, h = page.get_size()
                 total = _budget(ceil(w * scale), ceil(h * scale), i + 1, total)
                 with closing(page.render(scale=scale, draw_annots=True)) as bitmap:
-                    pages.append(Page(bitmap.to_pil().convert("RGB")))
+                    review = Page(bitmap.to_pil().convert("RGB"))
+                    if read_text:
+                        with closing(page.get_textpage()) as textpage:
+                            count = textpage.count_chars()
+                            characters += count
+                            if characters > 200_000:
+                                raise ReviewError("PDF 文字超过 20 万字符，无法逐字定位。")
+                            converter = bitmap.get_posconv(page)
+                            chars = []
+                            for j in range(count):
+                                code = pdfium.raw.FPDFText_GetUnicode(textpage, j)
+                                char = chr(code) if 0 < code <= 0x10ffff and not 0xd800 <= code <= 0xdfff else "�"
+                                chars.append(char)
+                                box = None
+                                if not char.isspace():
+                                    l, b, r, t = textpage.get_charbox(j)
+                                    x, y = converter.to_bitmap(l, b)
+                                    a, z = converter.to_bitmap(r, t)
+                                    rect = (max(0,min(x,a)-2), max(0,min(y,z)-2),
+                                            min(bitmap.width,max(x,a)+2), min(bitmap.height,max(y,z)+2))
+                                    if rect[0] < rect[2] and rect[1] < rect[3]:
+                                        box = rect
+                                review.glyphs.append(box)
+                            review.text = "".join(chars)
+                            review.match_text()
+                    pages.append(review)
     return pages
 
 
@@ -86,7 +131,7 @@ def open_pages(path):
     try:
         from PIL import Image, ImageOps
         if path.suffix.lower() == ".pdf":
-            pages = _render_pdf(path.read_bytes(), 2)
+            pages = _render_pdf(path.read_bytes(), 2, read_text=True)
         else:
             pages = []
             total = 0
@@ -150,7 +195,9 @@ def export_pages(source, pages, folder):
     def compact(text):
         return "".join(text.casefold().split())
     terms = {compact(term) for p in pages for r in p.regions if r.selected
-             for term in (r.terms or ((r.label,) if r.label != "手工选区" else ())) if term}
+             for term in (*r.terms, *((r.label,) if r.origin == "OCR" else ())) if term}
+    native_terms = {term for p in pages for r in p.regions if r.selected for term in r.terms}
+    scan_languages = {p.language for p in pages if p.language}
 
     def verify(saved):
         if use_pdf:
@@ -170,8 +217,16 @@ def export_pages(source, pages, folder):
         for i, (actual, expected, page) in enumerate(zip(decoded, images, pages, strict=True), 1):
             if actual.size != expected.size or actual.tobytes() != expected.tobytes():
                 raise ReviewError(f"第 {i} 页像素复检失败。")
-            if page.language:
-                lines = ocr.recognize(actual, page.language)
+            for term in native_terms:
+                start = page.text.find(term)
+                while start >= 0:
+                    for box in page.glyphs[start:start+len(term)]:
+                        if box and actual.crop(box).getbbox() is not None:
+                            raise ReviewError(f"第 {i} 页仍有选中文字的未遮除字形。")
+                    start = page.text.find(term, start+1)
+            # A value selected on one page can also occur on an unscanned page.
+            for language in (scan_languages if terms else ([page.language] if page.language else [])):
+                lines = ocr.recognize(actual, language)
                 text = compact(" ".join(word.text for line in lines for word in line))
                 if any(term in text for term in terms):
                     raise ReviewError(f"第 {i} 页 OCR 复检仍有已选文字。")

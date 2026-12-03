@@ -96,7 +96,10 @@ class PageReview:
         self.listing.delete(0, "end")
         for r in self.page.regions:
             self.listing.insert("end", ("遮除   " if r.selected else "保留   ") + r.label)
-        scan = f"OCR {self.page.language} · 识别结果需核对" if self.page.language else "本页未做 OCR"
+        scan = (f"OCR {self.page.language} 识别出 {sum(r.origin == 'OCR' for r in self.page.regions)} 个词，需人工核对"
+                if self.page.language else "本页未做 OCR")
+        if self.page.text:
+            scan = "已扫描 PDF 文字层。" + scan
         self.status.set(f"{scan}。在原图拖动补选区域，检查签名、人脸及二维码后确认本页。")
         self.draw()
 
@@ -168,7 +171,10 @@ class PageReview:
         if path:
             text, _ = read_utf8(path)
             self.words = tuple(w.strip() for w in text.splitlines() if w.strip())
-            self.status.set("词典已载入。点击「识别本页文字」应用。")
+            if self.page.text:
+                self.page.match_text(self.words)
+                self.refresh()
+            self.status.set("词典已载入当前页。图像文字可点击「识别本页文字」应用。")
 
     def scan(self):
         if self.page.language and not messagebox.askokcancel("重新识别", "将重新生成本页 OCR 选区，保留手工框选。", parent=self.win):
@@ -199,7 +205,7 @@ class PageReview:
         if not folder:
             return
         if not messagebox.askokcancel("导出像素副本", "副本只保留复核过的页面像素。PDF 的文字层、表单、附件、链接及元数据将移除。"
-                                      "单帧图像导出 PNG，多页内容导出图像 PDF。请确认目录未同步或共享。", parent=self.win):
+                                      "单帧图像导出 PNG，多页内容导出图像 PDF。已选 OCR 原值将使用本次识别语言逐页复查。请确认目录未同步或共享。", parent=self.win):
             return
         try:
             target = export_pages(self.source, self.pages, folder)
