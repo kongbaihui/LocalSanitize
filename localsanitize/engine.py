@@ -1,0 +1,211 @@
+"""Offline detection, review and verified export for text and flat JSON."""
+
+import codecs
+import ctypes
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+
+class ReviewError(ValueError):
+    """A user-facing error whose message contains no source text or path."""
+
+
+MAX_BYTES = 1024 * 1024
+# WinNT.h file attributes for cloud placeholders, absent from Python 3.13's stat.
+RECALL_ON_OPEN = 0x00040000
+RECALL_ON_DATA_ACCESS = 0x00400000
+EMAIL = re.compile(r"(?<![\w.%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", re.ASCII)
+PHONE = re.compile(r"(?<![0-9])1[3-9][0-9]{9}(?![0-9])")
+SECRET_KEY = r"(?:password|passwd|api[_-]?key|access[_-]?token|secret|token)"
+ASSIGNMENT = re.compile(rf"(?im)^[ \t]*{SECRET_KEY}[ \t]*[:=][ \t]*(?P<value>[^\r\n]+)")
+PEM = re.compile(r"-----BEGIN (?P<label>(?:[A-Z0-9]+ )*PRIVATE KEY)-----(?:(?!-----BEGIN ).)*?-----END (?P=label)-----", re.DOTALL)
+
+
+def check_local_drive(path):
+    if path.drive.startswith("\\\\") or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3, 6):
+        raise ReviewError("请选择本机磁盘上的文件或目录。")
+
+
+def local_path(path):
+    path = Path(path).absolute()
+    if os.name == "nt":
+        check_local_drive(path)
+    path = path.resolve(strict=True)
+    if os.name == "nt":
+        check_local_drive(path)
+        if path.stat().st_file_attributes & (stat.FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS):
+            raise ReviewError("该项目需要从远端读取，请选择已完整保存在本机的文件或目录。")
+    return path
+
+
+def output_directory(path):
+    folder = local_path(path)
+    if not folder.is_dir():
+        raise ReviewError("请选择本机目录。")
+    for name in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        location = os.environ.get(name)
+        if location and folder.is_relative_to(Path(location).resolve()):
+            raise ReviewError("目标位于 OneDrive 同步目录中，请另选本地目录。")
+    return folder
+
+
+def read_utf8(path):
+    path = local_path(path)
+    if not path.is_file():
+        raise ReviewError("请选择普通文件。")
+    with path.open("rb") as stream:
+        data = stream.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ReviewError("当前支持最大 1 MiB 的输入文件。")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ReviewError("无法按 UTF-8 解码。") from None
+    if "\x00" in text:
+        raise ReviewError("文件含有空字符，无法作为文本复核。")
+    return text, data.startswith(codecs.BOM_UTF8)
+
+
+def config_fields(text):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ReviewError("JSON 含有重复键，无法无歧义地回写。")
+        return result
+
+    try:
+        fields = json.loads(text, object_pairs_hook=unique)
+        if not isinstance(fields, dict) or any(not isinstance(v, str) for v in fields.values()):
+            raise ReviewError("当前 JSON 配置仅支持一层对象，字段值须全部为字符串。")
+        for value in (*fields.keys(), *fields.values()):
+            value.encode("utf-8")
+            if "\x00" in value:
+                raise ReviewError("JSON 解码后含有空字符，无法完整预览。")
+    except ReviewError:
+        raise
+    except (RecursionError, ValueError):
+        raise ReviewError("JSON 语法或字符编码无效。") from None
+    return fields
+
+
+@dataclass(frozen=True)
+class Document:
+    fields: dict[str, str]
+    suffix: str
+    bom: bool
+    source: Path | None = None
+
+    @classmethod
+    def open(cls, path):
+        suffix = Path(path).suffix.lower()
+        if suffix not in (".txt", ".json"):
+            raise ReviewError("当前支持 .txt 和 .json 文件。")
+        text, bom = read_utf8(path)
+        fields = config_fields(text) if suffix == ".json" else {"正文": text}
+        return cls(fields, suffix, bom, Path(path).resolve(strict=True))
+
+
+@dataclass(frozen=True, order=True)
+class Hit:
+    start: int
+    end: int
+    reason: str
+
+
+def merged(hits):
+    result = []
+    for hit in sorted(hits):
+        if result and hit.start < result[-1].end:
+            previous = result.pop()
+            reasons = dict.fromkeys((previous.reason + "、" + hit.reason).split("、"))
+            hit = Hit(previous.start, max(previous.end, hit.end), "、".join(reasons))
+        result.append(hit)
+    return result
+
+
+def detect(doc, words=()):
+    matches = {}
+    words = tuple(dict.fromkeys(word for word in words if word))
+    if len(words) > 512:
+        raise ReviewError("单次复核支持最多 512 个不同的词典条目。")
+    total = 0
+    for field, value in doc.fields.items():
+        hits = []
+        def add(start, end, reason):
+            nonlocal total
+            total += 1
+            if total > 5000:
+                raise ReviewError("命中超过单次复核上限（5000 处），请缩小输入或词典。")
+            hits.append(Hit(start, end, reason))
+
+        for pattern, reason in ((EMAIL, "邮箱"), (PHONE, "手机号"), (PEM, "私钥块"), (ASSIGNMENT, "凭据赋值")):
+            group = "value" if pattern is ASSIGNMENT else 0
+            for match in pattern.finditer(value):
+                add(*match.span(group), reason)
+        if value and doc.suffix == ".json" and re.fullmatch(SECRET_KEY, field, re.I):
+            add(0, len(value), "凭据字段")
+        for word in words:
+            start = value.find(word)
+            while start != -1:
+                add(start, start + len(word), "词典")
+                start = value.find(word, start + 1)
+        matches[field] = merged(hits)
+    return matches
+
+
+def replace(value, hits, replacement):
+    parts = []
+    cursor = 0
+    for hit in merged(hits):
+        if not 0 <= hit.start < hit.end <= len(value):
+            raise ReviewError("选区与原文不符，请重新复核。")
+        parts.extend((value[cursor:hit.start], replacement))
+        cursor = hit.end
+    return "".join(parts) + value[cursor:]
+
+
+def export(doc, selected, replacement, folder):
+    folder = output_directory(folder)
+    expected = {key: replace(value, selected[key], replacement) for key, value in doc.fields.items()}
+    removed = {value[h.start:h.end] for key, value in doc.fields.items() for h in selected[key]}
+    if not removed:
+        raise ReviewError("请先选择至少一处要处理的内容。")
+    if doc.suffix == ".json":
+        rendered = json.dumps(expected, ensure_ascii=False, indent=2) + "\n"
+    else:
+        rendered = expected["正文"]
+    encoding = "utf-8-sig" if doc.bom else "utf-8"
+    stage = tempfile.NamedTemporaryFile(dir=folder, prefix=".localsanitize-", suffix=".tmp", delete=False)
+    staged = Path(stage.name)
+    try:
+        with stage:
+            stage.write(rendered.encode(encoding))
+        actual = staged.read_bytes().decode(encoding)
+        fields = config_fields(actual) if doc.suffix == ".json" else {"正文": actual}
+        if fields != expected or actual != rendered:
+            raise ReviewError("副本复检失败，已停止交付。")
+        for key, value in fields.items():
+            if any(term in value or (doc.suffix == ".json" and term in key) for term in removed):
+                location = list(fields).index(key) + 1
+                raise ReviewError(f"第 {location} 个字段仍有选中原值。请检查重复项、字段名和替换文本。")
+        for number in range(1, 100_001):
+            name = "sanitized" if number == 1 else f"sanitized-{number}"
+            target = folder / (name + doc.suffix)
+            if target == doc.source:
+                continue
+            try:
+                if os.name == "nt":
+                    os.rename(staged, target)  # Windows refuses an existing destination.
+                else:
+                    os.link(staged, target)
+            except FileExistsError:
+                continue
+            return target
+        raise ReviewError("目标目录同名文件过多，请选择其他目录。")
+    finally:
+        staged.unlink(missing_ok=True)
