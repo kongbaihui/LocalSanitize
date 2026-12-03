@@ -1,0 +1,18 @@
+[project]
+name = "localsanitize"
+version = "0.2.0"
+description = "Offline review and redaction of sensitive files"
+requires-python = ">=3.13,<3.14"
+dependencies = []
+
+[project.optional-dependencies]
+media = ["Pillow>=11.1,<14", "pypdfium2>=4.30,<6", "pypdf>=6,<8"]
+ocr = [
+    "winrt-Windows.Media.Ocr>=3.2,<4; sys_platform == 'win32'",
+    "winrt-Windows.Graphics.Imaging>=3.2,<4; sys_platform == 'win32'",
+    "winrt-Windows.Storage.Streams>=3.2,<4; sys_platform == 'win32'",
+    "winrt-Windows.Foundation>=3.2,<4; sys_platform == 'win32'",
+    "winrt-Windows.Foundation.Collections>=3.2,<4; sys_platform == 'win32'",
+    "winrt-Windows.Globalization>=3.2,<4; sys_platform == 'win32'",
+]
+ner = ["jieba==0.42.1"]

@@ -180,12 +180,8 @@ def export(doc, selected, replacement, folder):
     else:
         rendered = expected["正文"]
     encoding = "utf-8-sig" if doc.bom else "utf-8"
-    stage = tempfile.NamedTemporaryFile(dir=folder, prefix=".localsanitize-", suffix=".tmp", delete=False)
-    staged = Path(stage.name)
-    try:
-        with stage:
-            stage.write(rendered.encode(encoding))
-        actual = staged.read_bytes().decode(encoding)
+    def verify(data):
+        actual = data.decode(encoding)
         fields = config_fields(actual) if doc.suffix == ".json" else {"正文": actual}
         if fields != expected or actual != rendered:
             raise ReviewError("副本复检失败，已停止交付。")
@@ -193,10 +189,24 @@ def export(doc, selected, replacement, folder):
             if any(term in value or (doc.suffix == ".json" and term in key) for term in removed):
                 location = list(fields).index(key) + 1
                 raise ReviewError(f"第 {location} 个字段仍有选中原值。请检查重复项、字段名和替换文本。")
+    return publish(rendered.encode(encoding), doc.suffix, folder, doc.source, verify)
+
+
+def publish(data, suffix, folder, source, verify, *, stem="sanitized"):
+    folder = output_directory(folder)
+    stage = tempfile.NamedTemporaryFile(dir=folder, prefix=".localsanitize-", suffix=".tmp", delete=False)
+    staged = Path(stage.name)
+    try:
+        with stage:
+            stage.write(data)
+        saved = staged.read_bytes()
+        if saved != data:
+            raise ReviewError("写出的数据与预期副本不一致。")
+        verify(saved)
         for number in range(1, 100_001):
-            name = "sanitized" if number == 1 else f"sanitized-{number}"
-            target = folder / (name + doc.suffix)
-            if target == doc.source:
+            name = stem if number == 1 else f"{stem}-{number}"
+            target = folder / (name + suffix)
+            if target == source:
                 continue
             try:
                 if os.name == "nt":

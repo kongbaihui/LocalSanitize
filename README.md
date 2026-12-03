@@ -1,6 +1,6 @@
 # LocalSanitize
 
-LocalSanitize 是一个在本机检测、复核和移除敏感信息的工具。当前版本提供 Windows 文本脱敏窗口，使用 CPU 和 Python 标准库运行，处理文件无需网络、账户、模型或远程 API。
+LocalSanitize 是一个在 Windows 本机检测、复核和移除敏感信息的工具。文本流程只需 Python 标准库，图像和 PDF 可启用本地 CPU OCR。处理文件无需网络、账户或远程 API。
 
 ## 启动
 
@@ -9,6 +9,8 @@ LocalSanitize 是一个在本机检测、复核和移除敏感信息的工具。
 ```powershell
 python -m localsanitize
 ```
+
+图像、PDF 和 OCR 使用项目专用环境。在准备依赖的 Windows 电脑上安装 Python 3.13、Tcl/Tk 和 uv，从仓库根目录执行 `uv sync --locked --extra media --extra ocr`。首次安装需要依赖包或已填充的 uv 缓存；缓存齐备时可加 `--offline`。安装完毕后，直接运行 `.\.venv\Scripts\python.exe -m localsanitize`。应用只使用 Windows 已安装的 OCR 语言，可在界面选择，缺少语言时仍可手工框选。
 
 ## 处理一个文件
 
@@ -20,4 +22,8 @@ python -m localsanitize
 
 原件始终只读。文件和词典只在当前会话读取，应用不保存操作日志。导出期间，所选目录会短暂包含一个待检副本，正常完成或发生可处理的错误时清理。请勿选择由其他软件同步或共享的目标目录。
 
-本阶段覆盖上述文本和配置内容。PDF、Office、图片、OCR、NER 和批量处理属于后续阶段。
+## 图像、扫描件与 PDF
+
+打开 PNG、JPEG、BMP、TIFF、WebP、GIF 或 PDF 后，按页查看原图。选择本机识别语言并点击 **识别本页文字**，匹配规则或词典的词会被框出。Windows OCR 提供词框，未提供置信度；逐个检查决定，或在原图上拖动补选签名、人脸等区域。可放大到原始尺寸检查细节，在 **副本预览** 查看实际遮除效果。确认每一页之后才可导出。倾斜文字无法可靠定位时会提示人工处理。
+
+单帧图像导出干净的 RGB PNG。PDF 和多帧图像生成仅含页面像素的 PDF；PDF 按 144 DPI 渲染，原来的可搜索文字、互动表单、附件、链接、隐藏层和元数据将丢弃。确认转换前请检查页面外观。程序从写出的副本重新解码全部页面，逐像素核对，已启用 OCR 的页还会重跑识别并搜索已选原值。单文件上限 64 MiB、150 页和累计 4000 万像素。

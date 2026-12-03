@@ -1,0 +1,178 @@
+"""Render pages to RGB, redact pixels, and publish only newly encoded content."""
+
+from dataclasses import dataclass, field
+from contextlib import closing
+from io import BytesIO
+from math import ceil
+from pathlib import Path
+
+from . import ocr
+from .engine import Document, ReviewError, detect, local_path, publish
+
+EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp", ".gif")
+MAX_PIXELS = 40_000_000
+
+
+@dataclass
+class Region:
+    box: tuple[int, int, int, int]
+    label: str
+    selected: bool = True
+    terms: tuple[str, ...] = ()
+
+
+@dataclass
+class Page:
+    image: object
+    regions: list[Region] = field(default_factory=list)
+    language: str = ""
+    reviewed: bool = False
+
+    def scan(self, language, words=()):
+        lines = ocr.recognize(self.image, language)
+        regions = []
+        for line in lines:
+            labels = [[] for _ in line]
+            for separator in (" ", ""):
+                text = separator.join(word.text for word in line)
+                hits = detect(Document({"行": text}, ".txt", False), words)["行"]
+                cursor = 0
+                for i, word in enumerate(line):
+                    end = cursor + len(word.text)
+                    labels[i].extend(text[h.start:h.end] for h in hits if h.start < end and h.end > cursor)
+                    cursor = end + len(separator)
+            for word, terms in zip(line, labels):
+                regions.append(Region(word.box, word.text, bool(terms), tuple(dict.fromkeys(terms))))
+        self.regions = [r for r in self.regions if r.label == "手工选区" and not r.terms] + regions
+        self.language = language
+        self.reviewed = False
+
+    def preview(self):
+        image = self.image.copy()
+        for region in self.regions:
+            if region.selected:
+                x1, y1, x2, y2 = region.box
+                if not (0 <= x1 < x2 <= image.width and 0 <= y1 < y2 <= image.height):
+                    raise ReviewError("有选区超出本页，请重新框选。")
+                image.paste((0, 0, 0), region.box)
+        return image
+
+
+def _budget(width, height, count, total):
+    total += width * height
+    if min(width, height) < 1 or total > MAX_PIXELS or count > 150:
+        raise ReviewError("文件超出单次复核上限（150 页、总计 4000 万像素）。")
+    return total
+
+
+def _render_pdf(data, scale):
+    import pypdfium2 as pdfium
+    pages = []
+    total = 0
+    with pdfium.PdfDocument(data) as pdf:
+        for i in range(len(pdf)):
+            with closing(pdf[i]) as page:
+                w, h = page.get_size()
+                total = _budget(ceil(w * scale), ceil(h * scale), i + 1, total)
+                with closing(page.render(scale=scale, draw_annots=True)) as bitmap:
+                    pages.append(Page(bitmap.to_pil().convert("RGB")))
+    return pages
+
+
+def open_pages(path):
+    path = local_path(path)
+    if path.stat().st_size > 64 * 1024 * 1024:
+        raise ReviewError("图像与 PDF 单文件上限为 64 MiB。")
+    try:
+        from PIL import Image, ImageOps
+        if path.suffix.lower() == ".pdf":
+            pages = _render_pdf(path.read_bytes(), 2)
+        else:
+            pages = []
+            total = 0
+            with Image.open(path, formats=("PNG", "JPEG", "TIFF", "WEBP", "BMP", "GIF")) as image:
+                for i in range(getattr(image, "n_frames", 1)):
+                    image.seek(i)
+                    total = _budget(*image.size, i + 1, total)
+                    rgba = ImageOps.exif_transpose(image).convert("RGBA")
+                    # Composite transparency before export to discard invisible RGB.
+                    clean = Image.new("RGB", rgba.size, "white")
+                    clean.paste(rgba, mask=rgba.getchannel("A"))
+                    pages.append(Page(clean))
+        if not pages:
+            raise ReviewError("文件没有可显示的页面。")
+        return pages
+    except ImportError:
+        raise ReviewError("缺少图像或 PDF 组件，请按 README 准备离线环境。") from None
+    except ReviewError:
+        raise
+    except Exception:
+        raise ReviewError("图像或 PDF 解析失败，请检查格式、密码和文件完整性。") from None
+
+
+def _pdf_bytes(images):
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+    writer = PdfWriter()
+    writer.metadata = None
+    for image in images:
+        width, height = image.size
+        page = writer.add_blank_page(width / 2, height / 2)
+        pixels = DecodedStreamObject()
+        pixels.set_data(image.tobytes())
+        stream = pixels.flate_encode()
+        stream.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                       NameObject("/Width"): NumberObject(width), NameObject("/Height"): NumberObject(height),
+                       NameObject("/ColorSpace"): NameObject("/DeviceRGB"), NameObject("/BitsPerComponent"): NumberObject(8)})
+        page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): DictionaryObject({
+            NameObject("/PageImage"): writer._add_object(stream)})})
+        content = DecodedStreamObject()
+        content.set_data(f"q {width / 2} 0 0 {height / 2} 0 0 cm /PageImage Do Q".encode("ascii"))
+        page.replace_contents(content)
+    buf = BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def export_pages(source, pages, folder):
+    from PIL import Image
+    source = Path(source)
+    if not pages or not all(p.reviewed for p in pages):
+        raise ReviewError("请逐页确认文字、签名、人脸和二维码等可见区域。")
+    images = [p.preview() for p in pages]
+    use_pdf = source.suffix.lower() == ".pdf" or len(pages) > 1
+    if use_pdf:
+        data = _pdf_bytes(images)
+    else:
+        buf = BytesIO()
+        images[0].save(buf, format="PNG")
+        data = buf.getvalue()
+    def compact(text):
+        return "".join(text.casefold().split())
+    terms = {compact(term) for p in pages for r in p.regions if r.selected
+             for term in (r.terms or ((r.label,) if r.label != "手工选区" else ())) if term}
+
+    def verify(saved):
+        if use_pdf:
+            from pypdf import PdfReader
+            pdf = PdfReader(BytesIO(saved), strict=True)
+            if len(pdf.pages) != len(pages) or pdf.attachments or pdf.metadata or pdf.xmp_metadata:
+                raise ReviewError("PDF 结构复检失败。")
+            for page in pdf.pages:
+                if page.extract_text() or "/Annots" in page or len(page.images) != 1:
+                    raise ReviewError("PDF 检出额外内容层。")
+            decoded = [p.image for p in _render_pdf(saved, 2)]
+        else:
+            with Image.open(BytesIO(saved)) as result:
+                if result.format != "PNG" or result.n_frames != 1 or result.info:
+                    raise ReviewError("图像结构或元数据复检失败。")
+                decoded = [result.copy()]
+        for i, (actual, expected, page) in enumerate(zip(decoded, images, pages, strict=True), 1):
+            if actual.size != expected.size or actual.tobytes() != expected.tobytes():
+                raise ReviewError(f"第 {i} 页像素复检失败。")
+            if page.language:
+                lines = ocr.recognize(actual, page.language)
+                text = compact(" ".join(word.text for line in lines for word in line))
+                if any(term in text for term in terms):
+                    raise ReviewError(f"第 {i} 页 OCR 复检仍有已选文字。")
+    return publish(data, ".pdf" if use_pdf else ".png", folder, source, verify)

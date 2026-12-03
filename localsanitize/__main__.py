@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from .engine import Document, Hit, ReviewError, detect, export, merged, output_directory, read_utf8, replace
+from .media import EXTENSIONS, open_pages
 
 
 class ReviewWindow:
@@ -84,9 +85,12 @@ class ReviewWindow:
         return [hit for hit in self.hits[key] if (key, hit) not in self.kept]
 
     def open_file(self):
-        path = filedialog.askopenfilename(filetypes=[("支持的文件", "*.txt *.json")])
+        path = filedialog.askopenfilename(filetypes=[("支持的文件", " ".join("*"+s for s in (".txt", ".json", *EXTENSIONS)))])
         if not path:
             return
+        self.open_path(Path(path))
+
+    def open_path(self, path):
         self.document = None
         self.hits = {}
         self.kept.clear()
@@ -96,6 +100,12 @@ class ReviewWindow:
         self.file_label.configure(text="尚未打开文件")
         self.status.set("正在打开文件。")
         self.refresh()
+        if path.suffix.lower() in EXTENSIONS:
+            from .page_review import PageReview
+            pages = open_pages(path)
+            self.status.set(f"已打开 {len(pages)} 页供逐页复核。")
+            PageReview(self.root, path, pages, self.media_saved)
+            return
         document = Document.open(path)
         self.hits = detect(document)
         self.document = document
@@ -106,6 +116,9 @@ class ReviewWindow:
             self.field.current(0)
         self.mode.set("原文")
         self.refresh()
+
+    def media_saved(self, target, handled, kept, manual):
+        self.status.set(f"复检通过 · {target.name}。已处理 {handled} 处，保留 {kept} 处。仅人工复核 {manual} 页。")
 
     def load_words(self):
         if self.document is None:

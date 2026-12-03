@@ -1,0 +1,57 @@
+"""Windows OCR reads pixels in memory and uses only installed language packs."""
+
+from dataclasses import dataclass
+from math import ceil, floor
+
+from .engine import ReviewError
+
+
+@dataclass(frozen=True)
+class Word:
+    text: str
+    box: tuple[int, int, int, int]
+
+
+def languages():
+    try:
+        from winrt.windows.media.ocr import OcrEngine
+        return [lang.language_tag for lang in OcrEngine.available_recognizer_languages]
+    except (ImportError, OSError, RuntimeError):
+        return []
+
+
+def recognize(image, language):
+    if language not in languages():
+        raise ReviewError("缺少所选的本地 OCR 语言或组件。可逐页手工框选。")
+    from winrt.windows.globalization import Language
+    from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
+    from winrt.windows.media.ocr import OcrEngine
+    from winrt.windows.storage.streams import DataWriter
+
+    if max(image.size) > OcrEngine.max_image_dimension:
+        raise ReviewError("本页尺寸超出系统 OCR 上限，请手工复核本页。")
+    try:
+        engine = OcrEngine.try_create_from_language(Language(language))
+        with DataWriter() as writer:
+            writer.write_bytes(image.convert("L").tobytes())
+            with SoftwareBitmap.create_copy_from_buffer(
+                writer.detach_buffer(), BitmapPixelFormat.GRAY8, *image.size
+            ) as bitmap:
+                result = engine.recognize_async(bitmap).get()
+        # WinRT reports rectangles before the text-angle transform. For skewed
+        # scans the user must place boxes on the original pixels themselves.
+        if abs(result.text_angle or 0) > 1:
+            raise ReviewError("OCR 检测到倾斜文字，无法可靠定位，请手工框选本页。")
+        lines = []
+        for line in result.lines:
+            words = []
+            for word in line.words:
+                r = word.bounding_rect
+                box = (max(0, floor(r.x) - 3), max(0, floor(r.y) - 3),
+                       min(image.width, ceil(r.x + r.width) + 3), min(image.height, ceil(r.y + r.height) + 3))
+                words.append(Word(word.text, box))
+            if words:
+                lines.append(words)
+        return lines
+    except (RuntimeError, OSError) as exc:
+        raise ReviewError("本页 OCR 失败，可重试或手工复核。") from exc

@@ -1,0 +1,213 @@
+"""Pixel review workspace shared by photographs, scans and PDF pages."""
+
+from math import ceil, floor
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from . import ocr
+from .engine import ReviewError, read_utf8
+from .media import Region, export_pages
+
+
+class PageReview:
+    def __init__(self, parent, source, pages, on_saved):
+        from PIL import ImageTk
+        self.photo_type = ImageTk.PhotoImage
+        self.source, self.pages, self.on_saved = source, pages, on_saved
+        self.win = tk.Toplevel(parent)
+        self.win.title(f"逐页复核 · {source.name}")
+        self.win.geometry("1000x680")
+        self.win.minsize(760, 530)
+        self.win.transient(parent)
+        self.win.grab_set()
+        self.words = ()
+        self.preview = tk.BooleanVar()
+        self.zoom = tk.StringVar(value="适合窗口")
+        self.language = tk.StringVar()
+        self.status = tk.StringVar()
+        self.drag = None
+        self.photo = None
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        bar = ttk.Frame(self.win, padding=10)
+        bar.pack(fill="x")
+        self.selector = ttk.Combobox(bar, state="readonly", width=16)
+        self.selector.pack(side="left")
+        self.selector.bind("<<ComboboxSelected>>", lambda _: self.refresh())
+        zoom = ttk.Combobox(bar, state="readonly", width=9, values=("适合窗口", "100%", "200%"), textvariable=self.zoom)
+        zoom.pack(side="left", padx=5)
+        zoom.bind("<<ComboboxSelected>>", lambda _: self.draw())
+        ttk.Checkbutton(bar, text="副本预览", variable=self.preview, command=self.draw).pack(side="left")
+        ttk.Button(bar, text="复检并导出…", command=self.save).pack(side="right")
+        ttk.Button(bar, text="确认本页", command=self.confirm).pack(side="right", padx=5)
+        body = ttk.Panedwindow(self.win, orient="horizontal")
+        body.pack(fill="both", expand=True, padx=10)
+        view = ttk.Frame(body)
+        side = ttk.Frame(body, padding=(10, 0, 0, 0))
+        body.add(view, weight=4)
+        body.add(side, weight=1)
+        self.canvas = tk.Canvas(view, background="#dbe1e6", highlightthickness=0)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        view.rowconfigure(0, weight=1)
+        view.columnconfigure(0, weight=1)
+        for orient in ("horizontal", "vertical"):
+            horizontal = orient == "horizontal"
+            scroll = ttk.Scrollbar(view, orient=orient, command=lambda *a, h=horizontal: self.scroll(h, *a))
+            scroll.grid(row=int(horizontal), column=int(not horizontal), sticky="ew" if horizontal else "ns")
+            self.canvas.configure(**{("xscrollcommand" if horizontal else "yscrollcommand"): scroll.set})
+        self.canvas.bind("<Configure>", lambda _: self.draw())
+        self.canvas.bind("<ButtonPress-1>", self.start)
+        self.canvas.bind("<B1-Motion>", self.motion)
+        self.canvas.bind("<ButtonRelease-1>", self.finish)
+        ttk.Label(side, text="本页文字与选区", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", pady=(2, 8))
+        installed = ocr.languages()
+        langs = ttk.Combobox(side, values=installed, textvariable=self.language, state="readonly", width=16)
+        langs.pack(fill="x")
+        if installed:
+            self.language.set(next((v for v in installed if v.startswith("zh")), installed[0]))
+        ocr_button = ttk.Button(side, text="识别本页文字", command=self.scan)
+        ocr_button.pack(fill="x", pady=4)
+        if not installed:
+            ocr_button.state(["disabled"])
+            ttk.Label(side, text="缺少本地 OCR，可手工框选。").pack(anchor="w")
+        ttk.Button(side, text="加载识别词典…", command=self.dictionary).pack(fill="x")
+        self.listing = tk.Listbox(side, width=25, exportselection=False, selectmode="extended")
+        self.listing.pack(fill="both", expand=True, pady=6)
+        self.listing.bind("<Double-Button-1>", lambda _: self.toggle())
+        self.listing.bind("<space>", lambda _: self.toggle())
+        ttk.Button(side, text="切换遮除 / 保留", command=self.toggle).pack(fill="x")
+        ttk.Label(self.win, textvariable=self.status, wraplength=730, padding=10).pack(fill="x")
+        self.update_selector(0)
+        self.refresh()
+
+    @property
+    def page(self):
+        return self.pages[self.selector.current()]
+
+    def update_selector(self, index):
+        self.selector.configure(values=[f"第 {i} 页 · {'已确认' if p.reviewed else '待复核'}"
+                                        for i, p in enumerate(self.pages, 1)])
+        self.selector.current(index)
+
+    def refresh(self):
+        self.drag = None
+        self.update_selector(self.selector.current())
+        self.listing.delete(0, "end")
+        for r in self.page.regions:
+            self.listing.insert("end", ("遮除   " if r.selected else "保留   ") + r.label)
+        scan = f"OCR {self.page.language} · 识别结果需核对" if self.page.language else "本页未做 OCR"
+        self.status.set(f"{scan}。在原图拖动补选区域，检查签名、人脸及二维码后确认本页。")
+        self.draw()
+
+    def draw(self):
+        index = self.selector.current()
+        if index < 0:
+            return
+        original = self.page.image
+        width, height = original.size
+        scale = {"100%": 1, "200%": 2}.get(self.zoom.get())
+        if scale is None:
+            scale = min(1, max(1, self.canvas.winfo_width()-2)/width, max(1, self.canvas.winfo_height()-2)/height)
+        size = (max(1, round(width*scale)), max(1, round(height*scale)))
+        self.sx, self.sy = size[0]/width, size[1]/height
+        # Only create the visible viewport at high zoom to bound display memory.
+        self.canvas.configure(scrollregion=(0, 0, *size))
+        left = max(0, min(width-1, floor(self.canvas.canvasx(0)/self.sx)))
+        top = max(0, min(height-1, floor(self.canvas.canvasy(0)/self.sy)))
+        right = min(width, left + ceil((self.canvas.winfo_width()+2)/self.sx))
+        bottom = min(height, top + ceil((self.canvas.winfo_height()+2)/self.sy))
+        tile = original.crop((left, top, right, bottom))
+        if self.preview.get():
+            for r in self.page.regions:
+                if r.selected:
+                    x, y, end, base = r.box
+                    tile.paste((0, 0, 0), (x-left, y-top, end-left, base-top))
+        self.photo = self.photo_type(tile.resize((max(1, round(tile.width*self.sx)),
+                                                 max(1, round(tile.height*self.sy)))), master=self.win)
+        self.canvas.delete("all")
+        self.canvas.create_image(left*self.sx, top*self.sy, anchor="nw", image=self.photo)
+        if not self.preview.get():
+            for region in self.page.regions:
+                if region.selected:
+                    x, y, r, b = region.box
+                    self.canvas.create_rectangle(x*self.sx, y*self.sy, r*self.sx, b*self.sy,
+                                                 outline="#ad4800", width=2, dash=(5, 2))
+
+    def scroll(self, horizontal, *args):
+        (self.canvas.xview if horizontal else self.canvas.yview)(*args)
+        self.draw()
+
+    def position(self, event):
+        return self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+
+    def start(self, event):
+        self.drag = None if self.preview.get() else self.position(event)
+
+    def motion(self, event):
+        if self.drag:
+            self.canvas.delete("drag")
+            self.canvas.create_rectangle(*self.drag, *self.position(event), tags="drag", outline="#075da3", width=2)
+
+    def finish(self, event):
+        if not self.drag:
+            return
+        x, y = self.position(event)
+        left, right = sorted((x, self.drag[0]))
+        top, bottom = sorted((y, self.drag[1]))
+        self.drag = None
+        box = (max(0, floor(left/self.sx)), max(0, floor(top/self.sy)),
+               min(self.page.image.width, ceil(right/self.sx)), min(self.page.image.height, ceil(bottom/self.sy)))
+        if box[2] > box[0] and box[3] > box[1]:
+            self.page.regions.append(Region(box, "手工选区"))
+            self.page.reviewed = False
+        self.refresh()
+
+    def dictionary(self):
+        path = filedialog.askopenfilename(parent=self.win, filetypes=[("UTF-8 词典", "*.txt")])
+        if path:
+            text, _ = read_utf8(path)
+            self.words = tuple(w.strip() for w in text.splitlines() if w.strip())
+            self.status.set("词典已载入。点击「识别本页文字」应用。")
+
+    def scan(self):
+        if self.page.language and not messagebox.askokcancel("重新识别", "将重新生成本页 OCR 选区，保留手工框选。", parent=self.win):
+            return
+        self.status.set("正在本机识别本页…")
+        self.win.update_idletasks()
+        self.page.scan(self.language.get(), self.words)
+        self.refresh()
+
+    def toggle(self):
+        for i in self.listing.curselection():
+            self.page.regions[i].selected = not self.page.regions[i].selected
+            self.page.reviewed = False
+        self.refresh()
+
+    def confirm(self):
+        self.page.reviewed = True
+        for i, page in enumerate(self.pages):
+            if not page.reviewed:
+                self.update_selector(i)
+                break
+        self.refresh()
+
+    def save(self):
+        if not all(p.reviewed for p in self.pages):
+            raise ReviewError("仍有待复核页面，请逐页确认。")
+        folder = filedialog.askdirectory(parent=self.win, mustexist=True, title="选择本机非同步目录")
+        if not folder:
+            return
+        if not messagebox.askokcancel("导出像素副本", "副本只保留复核过的页面像素。PDF 的文字层、表单、附件、链接及元数据将移除。"
+                                      "单帧图像导出 PNG，多页内容导出图像 PDF。请确认目录未同步或共享。", parent=self.win):
+            return
+        target = export_pages(self.source, self.pages, folder)
+        handled = sum(r.selected for p in self.pages for r in p.regions)
+        kept = sum(not r.selected for p in self.pages for r in p.regions)
+        manual = sum(not p.language for p in self.pages)
+        self.on_saved(target, handled, kept, manual)
+        self.close()
+
+    def close(self):
+        self.win.destroy()
+        self.photo = None
+        self.pages = []
