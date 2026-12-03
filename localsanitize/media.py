@@ -20,6 +20,11 @@ class Region:
     selected: bool = True
     terms: tuple[str, ...] = ()
     origin: str = "手工"
+    decided: bool = False
+
+    @property
+    def candidate(self):
+        return self.origin != "OCR" or bool(self.terms) or self.decided
 
 
 @dataclass

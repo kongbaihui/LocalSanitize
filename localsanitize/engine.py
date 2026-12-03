@@ -25,6 +25,10 @@ EMAIL = re.compile(r"(?<![\w.%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0
 PHONE = re.compile(r"(?<![0-9])1[3-9][0-9]{9}(?![0-9])")
 SECRET_KEY = r"(?:password|passwd|api[_-]?key|access[_-]?token|secret|token)"
 ASSIGNMENT = re.compile(rf"(?im)^[ \t]*{SECRET_KEY}[ \t]*[:=][ \t]*(?P<value>[^\r\n]+)")
+CODE_SECRET = re.compile(
+    rf"""(?ix)(?<![\w-])(?:[a-z][\w-]*[_-])?{SECRET_KEY}["']?[ \t]*[:=][ \t]*
+         (?P<quote>["'])(?P<value>(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+)(?P=quote)"""
+)
 PEM = re.compile(r"-----BEGIN (?P<label>(?:[A-Z0-9]+ )*PRIVATE KEY)-----(?:(?!-----BEGIN ).)*?-----END (?P=label)-----", re.DOTALL)
 
 
@@ -35,14 +39,26 @@ def check_local_drive(path):
 
 def local_path(path):
     path = Path(path).absolute()
-    if os.name == "nt":
+    if os.name != "nt":
+        return path.resolve(strict=True)
+    # Inspect each component before traversing it. Resolving an entire path
+    # first could already contact a share through a local directory junction.
+    for _ in range(32):
         check_local_drive(path)
-    path = path.resolve(strict=True)
-    if os.name == "nt":
-        check_local_drive(path)
-        if path.stat().st_file_attributes & (stat.FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS):
-            raise ReviewError("该项目需要从远端读取，请选择已完整保存在本机的文件或目录。")
-    return path
+        for part in (*reversed(path.parents), path):
+            info = part.lstat()
+            if info.st_file_attributes & (stat.FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS):
+                raise ReviewError("该项目需要从远端读取，请选择已完整保存在本机的文件或目录。")
+            if info.st_reparse_tag & 0x20000000:  # Name-surrogate reparse point
+                target = os.readlink(part)
+                if target.startswith("\\\\?\\UNC\\"):
+                    raise ReviewError("请选择本机目录，链接指向网络共享。")
+                target = target.removeprefix("\\\\?\\")
+                path = Path(os.path.abspath(part.parent / target / path.relative_to(part)))
+                break
+        else:
+            return path
+    raise ReviewError("无法验证链接目标，请直接选择本机文件。")
 
 
 def output_directory(path):
@@ -127,6 +143,7 @@ class Hit:
     start: int
     end: int
     reason: str
+    parts: tuple[tuple[int, int], ...] = ()
 
 
 def merged(hits):
@@ -135,7 +152,11 @@ def merged(hits):
         if result and hit.start < result[-1].end:
             previous = result.pop()
             reasons = dict.fromkeys((previous.reason + "、" + hit.reason).split("、"))
-            hit = Hit(previous.start, max(previous.end, hit.end), "、".join(reasons))
+            end = max(previous.end, hit.end)
+            spans = set(previous.parts + hit.parts)
+            spans.update(((previous.start, previous.end), (hit.start, hit.end)))
+            spans.discard((previous.start, end))
+            hit = Hit(previous.start, end, "、".join(reasons), tuple(sorted(spans)))
         result.append(hit)
     return result
 
@@ -155,8 +176,9 @@ def detect(doc, words=()):
                 raise ReviewError("命中超过单次复核上限（5000 处），请缩小输入或词典。")
             hits.append(Hit(start, end, reason))
 
-        for pattern, reason in ((EMAIL, "邮箱"), (PHONE, "手机号"), (PEM, "私钥块"), (ASSIGNMENT, "凭据赋值")):
-            group = "value" if pattern is ASSIGNMENT else 0
+        for pattern, reason in ((EMAIL, "邮箱"), (PHONE, "手机号"), (PEM, "私钥块"),
+                                (ASSIGNMENT, "凭据赋值"), (CODE_SECRET, "凭据字符串")):
+            group = "value" if "value" in pattern.groupindex else 0
             for match in pattern.finditer(value):
                 add(*match.span(group), reason)
         if value and doc.suffix == ".json" and re.fullmatch(SECRET_KEY, field, re.I):
@@ -185,7 +207,8 @@ def replace(value, hits, replacement):
 def export(doc, selected, replacement, folder):
     folder = output_directory(folder)
     expected = {key: replace(value, selected[key], replacement) for key, value in doc.fields.items()}
-    removed = {value[h.start:h.end] for key, value in doc.fields.items() for h in selected[key]}
+    removed = {value[a:b] for key, value in doc.fields.items() for h in selected[key]
+               for a,b in ((h.start,h.end), *h.parts)}
     if not removed and doc.layout is None:
         raise ReviewError("请先选择至少一处要处理的内容。")
     def check_residue(fields):
@@ -219,6 +242,16 @@ def export(doc, selected, replacement, folder):
 
 def publish(data, suffix, folder, source, verify, *, stem="sanitized"):
     folder = output_directory(folder)
+    def targets():
+        for number in range(1, 100_001):
+            name = stem if number == 1 else f"{stem}-{number}"
+            path = folder / (name + suffix)
+            if path != source:
+                yield path
+        raise ReviewError("目标目录同名文件过多，请选择其他目录。")
+    if os.name == "nt":
+        from .win_publish import publish_windows
+        return publish_windows(data, targets(), verify)
     stage = tempfile.NamedTemporaryFile(dir=folder, prefix=".localsanitize-", suffix=".tmp", delete=False)
     staged = Path(stage.name)
     try:
@@ -228,19 +261,11 @@ def publish(data, suffix, folder, source, verify, *, stem="sanitized"):
         if saved != data:
             raise ReviewError("写出的数据与预期副本不一致。")
         verify(saved)
-        for number in range(1, 100_001):
-            name = stem if number == 1 else f"{stem}-{number}"
-            target = folder / (name + suffix)
-            if target == source:
-                continue
+        for target in targets():
             try:
-                if os.name == "nt":
-                    os.rename(staged, target)  # Windows refuses an existing destination.
-                else:
-                    os.link(staged, target)
+                os.link(staged, target)
             except FileExistsError:
                 continue
             return target
-        raise ReviewError("目标目录同名文件过多，请选择其他目录。")
     finally:
         staged.unlink(missing_ok=True)

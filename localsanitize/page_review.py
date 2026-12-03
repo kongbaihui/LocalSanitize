@@ -26,6 +26,8 @@ class PageReview:
         self.zoom = tk.StringVar(value="适合窗口")
         self.language = tk.StringVar()
         self.status = tk.StringVar()
+        self.show_all = tk.BooleanVar()
+        self.visible = []
         self.drag = None
         self.photo = None
         self.win.protocol("WM_DELETE_WINDOW", self.close)
@@ -72,8 +74,15 @@ class PageReview:
             ocr_button.state(["disabled"])
             ttk.Label(side, text="缺少本地 OCR，可手工框选。").pack(anchor="w")
         ttk.Button(side, text="加载识别词典…", command=self.dictionary).pack(fill="x")
-        self.listing = tk.Listbox(side, width=25, exportselection=False, selectmode="extended")
-        self.listing.pack(fill="both", expand=True, pady=6)
+        ttk.Checkbutton(side, text="显示未命中的 OCR 文字", variable=self.show_all,
+                        command=self.refresh).pack(anchor="w", pady=(5, 0))
+        results = ttk.Frame(side)
+        results.pack(fill="both", expand=True, pady=6)
+        self.listing = tk.Listbox(results, width=25, exportselection=False, selectmode="extended")
+        scroll = ttk.Scrollbar(results, command=self.listing.yview)
+        self.listing.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.listing.pack(side="left", fill="both", expand=True)
         self.listing.bind("<Double-Button-1>", lambda _: self.toggle())
         self.listing.bind("<space>", lambda _: self.toggle())
         ttk.Button(side, text="切换遮除 / 保留", command=self.toggle).pack(fill="x")
@@ -94,8 +103,11 @@ class PageReview:
         self.drag = None
         self.update_selector(self.selector.current())
         self.listing.delete(0, "end")
-        for r in self.page.regions:
-            self.listing.insert("end", ("遮除   " if r.selected else "保留   ") + r.label)
+        self.visible = [i for i,r in enumerate(self.page.regions) if r.candidate or self.show_all.get()]
+        for i in self.visible:
+            r = self.page.regions[i]
+            decision = "遮除" if r.selected else "保留" if r.candidate else "未命中"
+            self.listing.insert("end", f"{decision}   {r.label}")
         scan = (f"OCR {self.page.language} 识别出 {sum(r.origin == 'OCR' for r in self.page.regions)} 个词，需人工核对"
                 if self.page.language else "本页未做 OCR")
         if self.page.text:
@@ -186,7 +198,9 @@ class PageReview:
 
     def toggle(self):
         for i in self.listing.curselection():
-            self.page.regions[i].selected = not self.page.regions[i].selected
+            region = self.page.regions[self.visible[i]]
+            region.selected = not region.selected
+            region.decided = True
             self.page.reviewed = False
         self.refresh()
 
@@ -213,7 +227,7 @@ class PageReview:
             self.on_failed()
             raise
         handled = sum(r.selected for p in self.pages for r in p.regions)
-        kept = sum(not r.selected for p in self.pages for r in p.regions)
+        kept = sum(not r.selected and r.candidate for p in self.pages for r in p.regions)
         manual = sum(not p.language for p in self.pages)
         self.close(saved=True)
         self.on_saved(target, handled, kept, manual)
