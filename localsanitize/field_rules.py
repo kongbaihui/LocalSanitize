@@ -38,6 +38,8 @@ ORDINARY_HEADERS = {
 def field_kind(label):
     key = canonical(label)
     kind = KINDS.get(key.removeprefix("我的").removeprefix("本人"))
+    if not kind and re.fullmatch(r"[a-z][a-z0-9_]*[_-]port", label, re.I | re.ASCII):
+        return "端口"
     if not kind and re.fullmatch(r"[a-z][a-z0-9_]*_(?:api_key|access_token|client_secret)", label, re.I):
         return "API 密钥"
     return kind
@@ -75,12 +77,12 @@ def valid_value(kind, value):
         return False
     if value.startswith(("请输入", "请填写", "请选择")):
         return False
-    if kind == "服务地址":
-        return valid_service(value)
     if kind in CREDENTIALS and re.fullmatch(r"\$\{[\w.:-]+\}|\{\{[^{}]+\}\}", value):
         return False
     if kind not in CREDENTIALS and (value.casefold() in ("null", "none", "n/a") or re.fullmatch(r"[-—*_•]+", value)):
         return False
+    if kind == "服务地址":
+        return valid_service(value)
     pattern = {"姓名": NAME, "账号": ACCOUNT, "学号": STUDENT, "电话": PHONE}.get(kind)
     return pattern is None or (canonical(value) not in KINDS and pattern.fullmatch(value) is not None)
 
@@ -147,8 +149,11 @@ def line_spans(line, allow_loose, suffix):
                 else:
                     raw = re.split(r"[ \t]+(?:#|//)|[，；。]|[（(](?=注意|说明|带句号|不带句号)", raw, maxsplit=1)[0]
             else:
-                raw = re.split(r"[,，;；。|#\t]", raw, maxsplit=1)[0]
-                if kind != "电话":
+                if kind == "服务地址":
+                    raw = re.split(r"[\s,，；。（）|]", raw, maxsplit=1)[0]
+                else:
+                    raw = re.split(r"[,，;；。|#\t]", raw, maxsplit=1)[0]
+                if kind not in ("电话", "服务地址"):
                     raw = re.split(r"[(（]", raw, maxsplit=1)[0]
                 if suffix in SOURCE_CODE and not raw.strip().isdecimal():
                     # A bare identifier or function call is code, not a literal value.

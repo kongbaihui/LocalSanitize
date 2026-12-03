@@ -6,6 +6,7 @@ import re
 from tkinter import font
 
 from . import ui
+from .markup import TABLE_RULE, table_cells
 
 
 INLINE = re.compile(
@@ -16,7 +17,6 @@ INLINE = re.compile(
     r"(?P<html></?[A-Za-z][\w:-]*(?:\s[^<>]*)?\s*/?>|&(?:#\d+|#x[\da-fA-F]+|\w+);)"
 )
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-ALIGN = re.compile(r":?-{3,}:?")
 
 
 def inline(line):
@@ -43,7 +43,7 @@ def inline(line):
 
 
 def cells(line):
-    return [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+    return [value for _, value in table_cells(line)]
 
 
 def blocks(source):
@@ -63,7 +63,7 @@ def blocks(source):
                 i += 1
             yield "<pre>" + escape("\n".join(lines[start:i])) + "</pre>"
             i += 1
-        elif "|" in line and i < len(lines) and "|" in lines[i] and all(ALIGN.fullmatch(c) for c in cells(lines[i])):
+        elif "|" in line and i < len(lines) and "|" in lines[i] and all(TABLE_RULE.fullmatch(c) for c in cells(lines[i])):
             yield "<table><tr>" + "".join(f"<th>{inline(c)}</th>" for c in cells(line)) + "</tr>"
             i += 1
             while i < len(lines) and "|" in lines[i] and lines[i].strip():

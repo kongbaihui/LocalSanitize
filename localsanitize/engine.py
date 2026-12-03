@@ -12,8 +12,8 @@ import stat
 import tempfile
 
 from .field_rules import CREDENTIALS, structured_span, text_spans, worksheet_labels
-from .endpoints import network_spans
-from .markup import markup_hits, pieces, readable_text, supports_markup
+from .endpoints import explicit_port, network_spans
+from .markup import MARKUP_SUFFIXES, markup_hits, markdown_network_cells, pieces, readable_text, supports_markup
 
 
 class ReviewError(ValueError):
@@ -207,6 +207,9 @@ def detect(doc, words=(), *, ocr=False):
                 add(hits, *match.span(), reason)
         for start, end, reason in network_spans(value):
             add(hits, start, end, reason)
+        if doc.suffix in MARKUP_SUFFIXES and not ocr:
+            for start, end, reason in markdown_network_cells(value):
+                add(hits, start, end, reason)
         label = field if doc.suffix == ".json" else columns.get(field, "")
         labeled = structured_span(label, value)
         if labeled:
@@ -271,9 +274,19 @@ def replace(value, hits, replacement):
 def export(doc, selected, replacement, folder):
     folder = output_directory(folder)
     expected = {key: replace(value, selected[key], replacement) for key, value in doc.fields.items()}
-    removed = {value[a:b] for key, value in doc.fields.items() for h in selected[key]
-               for a,b in ((h.start,h.end), *h.parts)}
-    if not removed and doc.layout is None:
+    # A standalone service port may also be a harmless order number or part of a date.
+    # Keep substring verification for secrets. Recheck port numbers in their own context.
+    ports, removed = set(), set()
+    for key, hits in selected.items():
+        source_text = doc.fields[key]
+        for hit in hits:
+            if hit.reason == "端口":
+                text = readable_text(source_text[hit.start:hit.end]).strip()
+                if text.isdecimal() and len(text) <= 5:
+                    ports.add(int(text))
+                    continue
+            removed.update(source_text[a:b] for a, b in ((hit.start, hit.end), *hit.parts))
+    if not (removed or ports) and doc.layout is None:
         raise ReviewError("请先选择至少一处要处理的内容。")
     markup_source = doc.suffix in (".html", ".htm") or any(
         supports_markup(doc.suffix, v) and re.search(r"</?[A-Za-z][\w:-]*(?=[\s/>])", v)
@@ -288,6 +301,14 @@ def export(doc, selected, replacement, folder):
                 decoded_source = unescape(value)
                 if any(term in visible or term in decoded_source for term in readable_terms):
                     raise ReviewError(f"第 {index} 个字段仍可读出已选原值。请检查字符实体、重复项和拆开的文字。")
+        if ports:
+            for index, (key, hits) in enumerate(detect(Document(fields, doc.suffix, doc.bom)).items(), 1):
+                for hit in hits:
+                    if {"内网地址", "服务地址", "端口"}.isdisjoint(hit.reason.split("、")):
+                        continue
+                    for a, b in ((hit.start, hit.end), *hit.parts):
+                        if explicit_port(unescape(fields[key][a:b]).strip()) in ports:
+                            raise ReviewError(f"第 {index} 个字段仍含已选的服务端口，请复核后导出。")
 
     if doc.layout is not None:
         from .office import office_bytes, read_office

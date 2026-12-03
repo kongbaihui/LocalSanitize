@@ -11,12 +11,13 @@ LOCAL_SUFFIXES = (".internal", ".lan", ".local", ".localhost", ".localdomain", "
                   ".corp", ".home.arpa", ".svc")
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 DNS = rf"{LABEL}(?:\.{LABEL})*"
-V6 = r"[a-f0-9:]*:[a-f0-9:.]+(?:%[\w.-]+)?"
+V6 = r"(?=[a-f0-9]{0,4}:[a-f0-9]{0,4}:)(?:[a-f0-9]{1,4}:|::)[a-f0-9:.]{0,44}(?:%[\w.-]+)?"
 HOST = rf"(?:\[{V6}\]|{DNS})"
 # Stop at prose and markup delimiters. Unmatched closing parentheses are trimmed below.
-TAIL = r"""(?:[/?#][^\s<>"'`|，。；、：（）“”‘’]*)?"""
+TAIL = r"""(?:[/?#][^\s　<>"'`|，。；、：（）“”‘’]*)?"""
 URL = re.compile(rf"""(?<![a-z0-9_])(?:https?|wss?|ssh|sftp|ftp)://(?:[^/@\s<>"'`|]+@)?(?P<host>{HOST})(?::(?P<port>[0-9]+))?(?![a-z0-9_:-]|\.[a-z0-9]){TAIL}""", re.I | re.ASCII)
-BARE = re.compile(rf"(?<![a-z0-9_.@:-])(?P<host>\[{V6}\]|{V6}|{LABEL}(?:\.{LABEL})+|localhost)(?::(?P<port>[0-9]+))?(?![a-z0-9_:-]|\.[a-z0-9]){TAIL}", re.I | re.ASCII)
+BARE = re.compile(rf"(?<![a-z0-9_.@-])(?P<host>\[{V6}\]|{V6}|{LABEL}(?:\.{LABEL})+|localhost)(?::(?P<port>[0-9]+))?(?![a-z0-9_:-]|\.[a-z0-9]){TAIL}", re.I | re.ASCII)
+SERVICE = re.compile(rf"(?P<host>{HOST})(?::(?P<port>[0-9]+))?{TAIL}", re.I | re.ASCII)
 VERSION = re.compile(r"(?:版本(?:号)?|version|ver)[ \t:=：]*$", re.I)
 
 
@@ -39,6 +40,8 @@ def classify(host):
 
 def candidate(match, url, text):
     host, port = match["host"], match["port"]
+    if not port and ":" in host:
+        host = host.rstrip(".")
     kind = classify(host)
     if not kind or (port is not None and not valid_port(port)):
         return None
@@ -52,7 +55,7 @@ def candidate(match, url, text):
         excess = tail.count(right) - tail.count(left)
         if excess > 0:
             tail = tail[:len(tail) - min(excess, len(tail) - len(tail.rstrip(right)))]
-    end = authority_end + len(tail)
+    end = authority_end + len(tail) - (len(match["host"]) - len(host))
     return match.start(), end, "内网地址" if kind == "local" else "服务地址"
 
 
@@ -78,8 +81,18 @@ def network_spans(text):
 
 
 def valid_service(value):
-    match = URL.fullmatch(value) or re.fullmatch(rf"(?P<host>{HOST})(?::(?P<port>[0-9]+))?{TAIL}",
-                                                 value, re.I | re.ASCII)
+    match = URL.fullmatch(value) or SERVICE.fullmatch(value)
     if match:
         return bool(classify(match["host"]) and (not match["port"] or valid_port(match["port"])))
     return ":" in value and classify(value) in ("local", "ip")
+
+
+def explicit_port(value):
+    if value.isdecimal() and len(value) <= 5:
+        value = str(int(value))
+    if valid_port(value):
+        return int(value)
+    match = URL.fullmatch(value) or SERVICE.fullmatch(value)
+    if match and match["port"] and valid_port(match["port"]):
+        return int(match["port"])
+    return None

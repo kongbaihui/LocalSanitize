@@ -174,7 +174,126 @@ def input_value_spans(raw):
             yield start, end, kind
 
 
+TABLE_RULE = re.compile(r":?-{3,}:?")
+
+
+def table_cells(line):
+    """Trim outer pipes and cell padding, retaining source character positions."""
+    start = len(line) - len(line.lstrip())
+    end = len(line.rstrip())
+    if start < end and line[start] == "|":
+        start += 1
+    if start < end and line[end - 1] == "|" and not line[:end - 1].endswith("\\"):
+        end -= 1
+    bounds = []
+    for border in re.finditer(r"(?<!\\)\|", line[start:end]):
+        bounds.append(start + border.start())
+    for stop in (*bounds, end):
+        cell = line[start:stop]
+        offset = start + len(cell) - len(cell.lstrip())
+        yield offset, cell.strip()
+        start = stop + 1
+
+
+def network_columns(cells):
+    columns = {}
+    for i, (_, value) in enumerate(cells):
+        kind = field_kind(unescape(value).strip("*_` "))
+        if kind in ("端口", "服务地址"):
+            columns[i] = kind
+    return columns
+
+
+def network_cells(columns, cells):
+    for i, kind in columns.items():
+        if i >= len(cells):
+            continue
+        start, text = cells[i]
+        value = text.strip("`")
+        decoded = unescape(value)
+        span = structured_span(kind, decoded)
+        if span:
+            offset = start + len(text) - len(text.lstrip("`"))
+            if decoded == value:
+                yield offset + span[0], offset + span[1], kind
+            else:
+                yield offset, offset + len(value), kind
+
+
+def markdown_network_cells(source):
+    if "|" not in source:
+        return
+    offset, fence = 0, ""
+    preceding, columns = [], {}
+    for line in source.splitlines(keepends=True):
+        stripped = line.strip()
+        if fence:
+            if len(stripped) >= len(fence) and not stripped.strip(fence[0]):
+                fence = ""
+        elif marker := re.match(r"^`{3,}|^~{3,}", stripped):
+            fence = marker[0]
+            preceding, columns = [], {}
+        elif "|" in line:
+            cells = [(offset + a, v) for a, v in table_cells(line)]
+            if preceding and cells and all(TABLE_RULE.fullmatch(v) for _, v in cells):
+                columns = network_columns(preceding)
+            elif columns:
+                yield from network_cells(columns, cells)
+            preceding = cells
+        else:
+            preceding, columns = [], {}
+        offset += len(line)
+
+
+def html_network_cells(source, parts):
+    if "<table" not in source.lower():
+        return
+    tables = []
+    row = cell = None
+    for part in parts:
+        if part.role != "tag":
+            if cell is not None and part.text.strip():
+                cell.append(part)
+            continue
+        tag = re.match(r"<(/?)(table|tr|td|th)\b", source[part.start:part.end], re.I)
+        if not tag:
+            continue
+        name = tag[2].lower()
+        closing = bool(tag[1])
+        if name == "table":
+            if not closing:
+                tables.append({})
+            elif tables:
+                tables.pop()
+            row = cell = None
+        elif tables and name == "tr":
+            if closing and row is not None:
+                headers = network_columns(row)
+                if headers or heading:
+                    tables[-1] = headers
+                else:
+                    yield from network_cells(tables[-1], row)
+            row, cell, heading = (None if closing else []), None, False
+        elif row is not None and not closing:
+            heading |= name == "th"
+            # Merged columns require a grid beyond the simple header mapping.
+            if re.search(r"\b(?:colspan|rowspan)\s*=", source[part.start:part.end], re.I):
+                tables[-1] = {}
+                row = cell = None
+            else:
+                cell = []
+        elif row is not None and cell is not None:
+            if len(cell) == 1:
+                p = cell[0]
+                raw = source[p.start:p.end]
+                row.append((p.start + len(raw) - len(raw.lstrip()), raw.strip()))
+            else:
+                row.append((0, ""))
+            cell = None
+
+
 def markup_hits(source, parts, suffix, allow_loose):
+    yield from html_network_cells(source, parts)
     visible = "".join(p.text for p in parts)
     offset = 0
     previous = None
