@@ -176,7 +176,8 @@ def replace(value, hits, replacement):
     for hit in merged(hits):
         if not 0 <= hit.start < hit.end <= len(value):
             raise ReviewError("选区与原文不符，请重新复核。")
-        parts.extend((value[cursor:hit.start], replacement))
+        target = value[hit.start:hit.end]
+        parts.extend((value[cursor:hit.start], replacement(target) if callable(replacement) else replacement))
         cursor = hit.end
     return "".join(parts) + value[cursor:]
 

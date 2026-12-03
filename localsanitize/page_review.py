@@ -10,10 +10,11 @@ from .media import Region, export_pages
 
 
 class PageReview:
-    def __init__(self, parent, source, pages, on_saved):
+    def __init__(self, parent, source, pages, on_saved, on_failed, on_cancelled):
         from PIL import ImageTk
         self.photo_type = ImageTk.PhotoImage
         self.source, self.pages, self.on_saved = source, pages, on_saved
+        self.on_failed, self.on_cancelled = on_failed, on_cancelled
         self.win = tk.Toplevel(parent)
         self.win.title(f"逐页复核 · {source.name}")
         self.win.geometry("1000x680")
@@ -200,14 +201,20 @@ class PageReview:
         if not messagebox.askokcancel("导出像素副本", "副本只保留复核过的页面像素。PDF 的文字层、表单、附件、链接及元数据将移除。"
                                       "单帧图像导出 PNG，多页内容导出图像 PDF。请确认目录未同步或共享。", parent=self.win):
             return
-        target = export_pages(self.source, self.pages, folder)
+        try:
+            target = export_pages(self.source, self.pages, folder)
+        except (OSError, ReviewError):
+            self.on_failed()
+            raise
         handled = sum(r.selected for p in self.pages for r in p.regions)
         kept = sum(not r.selected for p in self.pages for r in p.regions)
         manual = sum(not p.language for p in self.pages)
+        self.close(saved=True)
         self.on_saved(target, handled, kept, manual)
-        self.close()
 
-    def close(self):
+    def close(self, saved=False):
         self.win.destroy()
         self.photo = None
         self.pages = []
+        if not saved:
+            self.on_cancelled()
