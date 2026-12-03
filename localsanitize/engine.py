@@ -22,7 +22,7 @@ class ReviewError(ValueError):
 
 MAX_BYTES = 1024 * 1024
 TEXT_SUFFIXES = (".txt", ".log", ".py", ".js", ".ts", ".rs", ".c", ".cpp", ".cs", ".java",
-                 ".sh", ".ps1", ".env", ".ini", ".cfg", ".toml", ".yaml", ".yml", ".md", ".html", ".htm")
+                 ".sh", ".ps1", ".env", ".ini", ".cfg", ".toml", ".yaml", ".yml", ".md", ".markdown", ".html", ".htm")
 # WinNT.h file attributes for cloud placeholders, absent from Python 3.13's stat.
 RECALL_ON_OPEN = 0x00040000
 RECALL_ON_DATA_ACCESS = 0x00400000
@@ -248,16 +248,24 @@ def detect(doc, words=(), *, ocr=False):
     return {key: merged(hits) for key, hits in matches.items()}
 
 
-def replace(value, hits, replacement):
-    parts = []
+def replacement_runs(value, hits, replacement):
+    """Yield both versions of each unchanged or selected span for preview and export."""
     cursor = 0
     for hit in merged(hits):
         if not 0 <= hit.start < hit.end <= len(value):
             raise ReviewError("选区与原文不符，请重新复核。")
         target = value[hit.start:hit.end]
-        parts.extend((value[cursor:hit.start], replacement(target) if callable(replacement) else replacement))
+        if cursor < hit.start:
+            unchanged = value[cursor:hit.start]
+            yield unchanged, unchanged, False
+        yield target, replacement(target) if callable(replacement) else replacement, True
         cursor = hit.end
-    return "".join(parts) + value[cursor:]
+    if cursor < len(value):
+        yield value[cursor:], value[cursor:], False
+
+
+def replace(value, hits, replacement):
+    return "".join(new for _, new, _ in replacement_runs(value, hits, replacement))
 
 
 def export(doc, selected, replacement, folder):

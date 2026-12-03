@@ -43,6 +43,7 @@ class PageReview:
         for label, preview in (("原图", False), ("副本预览", True)):
             ttk.Radiobutton(bar, text=label, variable=self.preview, value=preview, style="Tab.Toolbutton",
                             command=self.draw).pack(side="left")
+        ttk.Button(bar, text="左右对比", command=self.compare).pack(side="left", padx=4)
         ttk.Button(bar, text="复检并导出", command=self.save, style="Primary.TButton").pack(side="right")
         ttk.Button(bar, text="确认本页", command=self.confirm).pack(side="right", padx=5)
         body = ttk.Panedwindow(self.win, orient="horizontal")
@@ -99,6 +100,10 @@ class PageReview:
     @property
     def page(self):
         return self.pages[self.selector.current()]
+
+    def compare(self):
+        from .comparison import compare_page
+        compare_page(self.win, self.page, self.selector.current() + 1)
 
     def update_selector(self, index):
         self.selector.configure(values=[f"第 {i} 页 · {'已确认' if p.reviewed else '待复核'}"

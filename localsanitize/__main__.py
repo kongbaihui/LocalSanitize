@@ -29,6 +29,7 @@ class ReviewWindow:
         self.kept = set()
         self.keys = []
         self.mode = tk.StringVar(value="原文")
+        self.comparison = None
         self.strategy = tk.StringVar(value="掩码")
         self.status = tk.StringVar()
         ui.style_window(root)
@@ -117,10 +118,11 @@ class ReviewWindow:
         title.columnconfigure(0, weight=1)
         self.file_label = ttk.Label(title, style="Title.TLabel", anchor="w", width=1)
         self.file_label.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        ttk.Label(title, text="处理方式", style="Quiet.TLabel").grid(row=0, column=1, padx=(0, 6))
+        ttk.Button(title, text="左右对比", command=self.compare).grid(row=0, column=1, padx=(0, 10))
+        ttk.Label(title, text="处理方式", style="Quiet.TLabel").grid(row=0, column=2, padx=(0, 6))
         strategy = ttk.Combobox(title, textvariable=self.strategy, values=("掩码", "删除", "一致替换"),
                                 state="readonly", width=8)
-        strategy.grid(row=0, column=2)
+        strategy.grid(row=0, column=3)
         strategy.bind("<<ComboboxSelected>>", lambda _: self.refresh())
 
         body = ttk.Frame(self.workspace)
@@ -216,6 +218,14 @@ class ReviewWindow:
 
     def selected(self, key):
         return [hit for hit in self.hits[key] if (key, hit) not in self.kept]
+
+    def compare(self):
+        if self.comparison is None:
+            from .comparison import TextComparison
+            self.comparison = TextComparison(self)
+        else:
+            self.comparison.win.lift()
+            self.comparison.win.focus_set()
 
     def open_file(self):
         path = filedialog.askopenfilename(filetypes=FILE_TYPES)
@@ -433,6 +443,8 @@ class ReviewWindow:
             self.no_hits.configure(text="当前字段未检出敏感项" if key is not None else "文件没有可复核的字段")
             self.no_hits.grid(row=1, column=0, sticky="nsew")
         self.update_toggle_button()
+        if self.comparison is not None:
+            self.comparison.refresh()
         if self.document is not None:
             count = sum(map(len, self.hits.values()))
             self.status.set(f"全文待处理 {count - len(self.kept)} 处，保留 {len(self.kept)} 处。请核对是否有遗漏。"

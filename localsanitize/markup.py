@@ -8,7 +8,7 @@ import re
 from .field_rules import ALIASES, CREDENTIALS, FIELD, QUOTED, SOURCE_CODE, field_kind, structured_span, text_spans
 
 
-MARKUP_SUFFIXES = {".txt", ".log", ".md", ".html", ".htm", ".docx", ".xlsx", ".json"}
+MARKUP_SUFFIXES = {".txt", ".log", ".md", ".markdown", ".html", ".htm", ".docx", ".xlsx", ".json"}
 INLINE = {"code", "kbd", "samp", "tt"}
 STYLE = {"strong", "b", "em", "i", "span", "u", "mark"}
 BLOCK = {"br", "p", "div", "li", "ul", "ol", "td", "th", "tr", "pre", "hr", "section",
