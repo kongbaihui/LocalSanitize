@@ -10,6 +10,8 @@ import re
 import stat
 import tempfile
 
+from .field_rules import structured_span, text_spans, worksheet_labels
+
 
 class ReviewError(ValueError):
     """A user-facing error whose message contains no source text or path."""
@@ -22,13 +24,6 @@ TEXT_SUFFIXES = (".txt", ".log", ".py", ".js", ".ts", ".rs", ".c", ".cpp", ".cs"
 RECALL_ON_OPEN = 0x00040000
 RECALL_ON_DATA_ACCESS = 0x00400000
 EMAIL = re.compile(r"(?<![\w.%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", re.ASCII)
-PHONE = re.compile(r"(?<![0-9])1[3-9][0-9]{9}(?![0-9])")
-SECRET_KEY = r"(?:password|passwd|api[_-]?key|access[_-]?token|secret|token)"
-ASSIGNMENT = re.compile(rf"(?im)^[ \t]*{SECRET_KEY}[ \t]*[:=][ \t]*(?P<value>[^\r\n]+)")
-CODE_SECRET = re.compile(
-    rf"""(?ix)(?<![\w-])(?:[a-z][\w-]*[_-])?{SECRET_KEY}["']?[ \t]*[:=][ \t]*
-         (?P<quote>["'])(?P<value>(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+)(?P=quote)"""
-)
 PEM = re.compile(r"-----BEGIN (?P<label>(?:[A-Z0-9]+ )*PRIVATE KEY)-----(?:(?!-----BEGIN ).)*?-----END (?P=label)-----", re.DOTALL)
 
 
@@ -161,12 +156,14 @@ def merged(hits):
     return result
 
 
-def detect(doc, words=()):
+def detect(doc, words=(), *, ocr=False):
     matches = {}
     words = tuple(dict.fromkeys(word for word in words if word))
     if len(words) > 512:
         raise ReviewError("单次复核支持最多 512 个不同的词典条目。")
     total = 0
+    columns = worksheet_labels(doc.fields) if doc.suffix == ".xlsx" else {}
+    structured = doc.suffix in (".json", ".xlsx")
     for field, value in doc.fields.items():
         hits = []
         def add(start, end, reason):
@@ -176,13 +173,16 @@ def detect(doc, words=()):
                 raise ReviewError("命中超过单次复核上限（5000 处），请缩小输入或词典。")
             hits.append(Hit(start, end, reason))
 
-        for pattern, reason in ((EMAIL, "邮箱"), (PHONE, "手机号"), (PEM, "私钥块"),
-                                (ASSIGNMENT, "凭据赋值"), (CODE_SECRET, "凭据字符串")):
-            group = "value" if "value" in pattern.groupindex else 0
+        for pattern, reason in ((EMAIL, "邮箱"), (PEM, "私钥块")):
             for match in pattern.finditer(value):
-                add(*match.span(group), reason)
-        if value and doc.suffix == ".json" and re.fullmatch(SECRET_KEY, field, re.I):
-            add(0, len(value), "凭据字段")
+                add(*match.span(), reason)
+        label = field if doc.suffix == ".json" else columns.get(field, "")
+        labeled = structured_span(label, value)
+        if labeled:
+            add(*labeled)
+        else:
+            for span in text_spans(value, allow_loose=not structured, suffix=doc.suffix, ocr=ocr):
+                add(*span)
         for word in words:
             start = value.find(word)
             while start != -1:

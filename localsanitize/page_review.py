@@ -107,6 +107,8 @@ class PageReview:
         for i in self.visible:
             r = self.page.regions[i]
             decision = "遮除" if r.selected else "保留" if r.candidate else "未命中"
+            if r.partial_word and not r.decided:
+                decision = "需手工框选"
             self.listing.insert("end", f"{decision}   {r.label}")
         scan = (f"OCR {self.page.language} 识别出 {sum(r.origin == 'OCR' for r in self.page.regions)} 个词，需人工核对"
                 if self.page.language else "本页未做 OCR")
@@ -114,6 +116,8 @@ class PageReview:
             scan = "本页 OCR 未完成，请重试或手工复核"
         if self.page.text:
             scan = "已扫描 PDF 文字层。" + scan
+        if any(r.partial_word and not r.decided for r in self.page.regions):
+            scan += "。有词框同时包含字段值和其他文字，请在原图框选所需部分"
         self.status.set(f"{scan}。在原图拖动补选区域，检查签名、人脸及二维码后确认本页。")
         self.draw()
 
@@ -209,6 +213,10 @@ class PageReview:
         self.refresh()
 
     def confirm(self):
+        if any(r.partial_word and not r.decided for r in self.page.regions) and not messagebox.askokcancel(
+            "确认混合词框", "有 OCR 词框同时包含敏感值和其他文字。已在原图补选敏感部分，或决定保留吗？", parent=self.win
+        ):
+            return
         if self.page.scan_failed and not messagebox.askokcancel(
             "确认人工复核", "本页 OCR 未完成。已用原图逐项核对并补选全部需遮除区域吗？", parent=self.win
         ):

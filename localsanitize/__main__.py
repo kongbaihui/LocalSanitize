@@ -270,9 +270,14 @@ class ReviewWindow:
         self.add_hits(detect(self.document, words))
 
     def add_hits(self, candidates):
+        kept_spans = {(key, hit.start, hit.end) for key, hit in self.kept}
+        kept = set()
         for key in self.keys:
             self.hits[key] = merged(self.hits[key] + candidates[key])
-        self.kept.intersection_update((key, hit) for key in self.keys for hit in self.hits[key])
+            for hit in self.hits[key]:
+                if (key, hit.start, hit.end) in kept_spans or any((key, a, b) in kept_spans for a, b in hit.parts):
+                    kept.add((key, hit))
+        self.kept = kept
         self.refresh()
 
     def refresh(self):

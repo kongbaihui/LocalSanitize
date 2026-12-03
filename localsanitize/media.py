@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import ocr
 from .engine import Document, ReviewError, detect, local_path, publish
+from .field_rules import ocr_fields
 
 EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp", ".gif")
 MAX_PIXELS = 40_000_000
@@ -21,6 +22,7 @@ class Region:
     terms: tuple[str, ...] = ()
     origin: str = "手工"
     decided: bool = False
+    partial_word: bool = False
 
     @property
     def candidate(self):
@@ -58,18 +60,24 @@ class Page:
         self.regions = [r for r in self.regions if r.origin != "OCR"]
         lines = ocr.recognize(self.image, language)
         regions = []
-        for line in lines:
+        for line in (group for words_in_line in lines for group in ocr_fields(words_in_line)):
             labels = [[] for _ in line]
+            covered = [False] * len(line)
             for separator in (" ", ""):
                 text = separator.join(word.text for word in line)
-                hits = detect(Document({"行": text}, ".txt", False), words)["行"]
+                hits = detect(Document({"行": text}, ".txt", False), words, ocr=True)["行"]
                 cursor = 0
                 for i, word in enumerate(line):
                     end = cursor + len(word.text)
-                    labels[i].extend(text[h.start:h.end] for h in hits if h.start < end and h.end > cursor)
+                    for hit in hits:
+                        if hit.start < end and cursor < hit.end:
+                            labels[i].append(text[hit.start:hit.end])
+                            if hit.start <= cursor and end <= hit.end:
+                                covered[i] = True
                     cursor = end + len(separator)
-            for word, terms in zip(line, labels):
-                regions.append(Region(word.box, word.text, bool(terms), tuple(dict.fromkeys(terms)), "OCR"))
+            for word, terms, full in zip(line, labels, covered):
+                regions.append(Region(word.box, word.text, full, tuple(dict.fromkeys(terms)), "OCR",
+                                      partial_word=bool(terms) and not full))
         self.regions.extend(regions)
         self.language = language
         self.scan_failed = False
@@ -205,7 +213,7 @@ def export_pages(source, pages, folder):
     def compact(text):
         return "".join(text.casefold().split())
     terms = {compact(term) for p in pages for r in p.regions if r.selected
-             for term in (*r.terms, *((r.label,) if r.origin == "OCR" else ())) if term}
+             for term in (*r.terms, *((r.label,) if r.origin == "OCR" and r.decided else ())) if term}
     native_terms = {term for p in pages for r in p.regions if r.selected for term in r.terms}
     scan_languages = {p.language for p in pages if p.language}
 
