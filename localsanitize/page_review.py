@@ -78,6 +78,8 @@ class PageReview:
             ocr_button.state(["disabled"])
             ttk.Label(side, text="缺少本地 OCR，可手工框选。", style="Note.Surface.TLabel").pack(anchor="w")
         ttk.Button(side, text="加载识别词典…", command=self.dictionary).pack(fill="x")
+        self.ner_button = ttk.Button(side, text="识别文字层中文实体", command=self.tag_entities)
+        self.ner_button.pack(fill="x", pady=(4, 0))
         ttk.Checkbutton(side, text="显示未命中的 OCR 文字", variable=self.show_all,
                         command=self.refresh).pack(anchor="w", pady=(5, 0))
         results = ttk.Frame(side)
@@ -112,6 +114,7 @@ class PageReview:
 
     def refresh(self):
         self.drag = None
+        self.ner_button.state(["!disabled" if self.page.text.strip() else "disabled"])
         self.update_selector(self.selector.current())
         self.listing.delete(0, "end")
         self.visible = [i for i,r in enumerate(self.page.regions) if r.candidate or self.show_all.get()]
@@ -204,6 +207,16 @@ class PageReview:
                 self.page.match_text(self.words)
                 self.refresh()
             self.status.set("词典已载入当前页。图像文字可点击「识别本页文字」应用。")
+
+    def tag_entities(self):
+        self.status.set("正在本机识别本页文字层的人名、机构名和地名…")
+        self.win.update_idletasks()
+        try:
+            added, missing = self.page.match_entities()
+        finally:
+            self.refresh()
+        note = f" 有 {missing} 处缺少字框，请对照原页手工框选。" if missing else ""
+        self.status.set(f"文字层实体识别完成，新增 {added} 个选区。{note}请复核本页。")
 
     def scan(self):
         if self.page.language and not messagebox.askokcancel("重新识别", "将重新生成本页 OCR 选区，保留手工框选。", parent=self.win):

@@ -41,17 +41,43 @@ class Page:
 
     def match_text(self, words=()):
         hits = detect(Document({"正文": self.text}, ".txt", False), words)["正文"]
-        regions = []
+        self.add_text_hits(hits)
+        self.reviewed = False
+
+    def match_entities(self):
+        from .entities import entities
+        if not self.text.strip():
+            raise ReviewError("本页没有可定位的 PDF 文字层。可使用本地 OCR 或手工框选。")
+        hits = entities(Document({"正文": self.text}, ".txt", False))["正文"]
+        return self.add_text_hits(hits, require_all_glyphs=True)
+
+    def add_text_hits(self, hits, *, require_all_glyphs=False):
+        existing = {r.box: r for r in self.regions if r.origin == "文本层"}
+        kept = [r.box for r in existing.values() if r.decided and not r.selected]
+        added = missing = 0
         for hit in hits:
-            boxes = [b for b in self.glyphs[hit.start:hit.end] if b]
+            term = self.text[hit.start:hit.end]
+            glyphs = self.glyphs[hit.start:hit.end]
+            if require_all_glyphs and any(not box and not char.isspace() for char, box in zip(term, glyphs, strict=True)):
+                missing += 1
+                continue
+            boxes = [b for b in glyphs if b]
             if boxes:
                 box = (min(b[0] for b in boxes), min(b[1] for b in boxes),
                        max(b[2] for b in boxes), max(b[3] for b in boxes))
-                term = self.text[hit.start:hit.end]
-                regions.append(Region(box, f"{hit.reason} · {term}", True, (term,), "文本层"))
-        known = {r.box for r in self.regions if r.origin == "文本层"}
-        self.regions.extend(r for r in regions if r.box not in known)
-        self.reviewed = False
+                if box in existing:
+                    continue
+                region = Region(box, f"{hit.reason} · {term}", True, (term,), "文本层")
+                if any(x < box[2] and box[0] < r and y < box[3] and box[1] < b for x, y, r, b in kept):
+                    region.selected = False
+                self.regions.append(region)
+                existing[box] = region
+                added += 1
+            else:
+                missing += 1
+        if added or missing:
+            self.reviewed = False
+        return added, missing
 
     def scan(self, language, words=()):
         self.reviewed = False

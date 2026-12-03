@@ -15,7 +15,11 @@ ALIASES = {
     "密码": ("密码", "口令", "登录密码", "初始密码", "账户密码", "password", "passwd", "pwd", "db_password"),
     "API 密钥": ("API Key", "API 密钥", "接口密钥", "密钥", "访问令牌", "令牌", "api_key",
                  "access_token", "api_token", "auth_token", "token", "secret", "secret_key", "client_secret"),
-    "姓名": ("真实姓名", "姓名", "学生姓名", "联系人姓名", "联系人", "real_name", "full_name", "student_name"),
+    "姓名": ("真实姓名", "姓名", "学生姓名", "联系人姓名", "联系人", "项目负责人", "技术负责人", "负责人",
+           "申请人", "申报人", "编写人", "审核人", "real_name", "full_name", "student_name"),
+    "机构名": ("机构名", "申报单位", "申请单位", "承担单位", "牵头单位", "合作单位", "建设单位"),
+    "地名": ("地名", "实施地点", "项目地点", "建设地点", "试点地点", "部署地点"),
+    "项目代号": ("项目代号", "项目编号", "课题编号"),
     "学号": ("学号", "学生编号", "学生学号", "student_id", "student_no", "student_number"),
     "电话": ("电话", "电话号码", "联系电话", "手机", "手机号", "手机号码", "移动电话", "座机",
             "联系方式", "联系", "phone", "phone_number", "mobile", "mobile_phone", "tel"),
@@ -62,6 +66,8 @@ FORMATTED_PHONE = re.compile(rf"(?<![a-zA-Z0-9_+-])(?:{MOBILE}|{LANDLINE})(?![a-
 NAME = re.compile(r"(?:[\u3400-\u9fff]{2,5}|[\u3400-\u9fff]+(?:[·•][\u3400-\u9fff]+)+|[A-Za-z][A-Za-z'-]*(?: +[A-Za-z][A-Za-z'-]*)+)")
 STUDENT = re.compile(r"(?=[A-Za-z0-9-]*[0-9])[A-Za-z0-9][A-Za-z0-9-]{1,31}")
 ACCOUNT = re.compile(r"[\w.@+\-·]+")
+REPORT_VALUE = re.compile(r"[\w·-][\w· \-]{1,79}")
+PROJECT_CODE = re.compile(r"[\w-]{2,48}")
 ABSENT = {"无", "暂无", "未提供", "未填写", "未设置", "待填写", "选填", "必填", "必填项", "必填字段", "可选项", "[已遮除]"}
 CREDENTIALS = {"密码", "API 密钥"}
 SOURCE_CODE = {".py", ".js", ".ts", ".rs", ".c", ".cpp", ".cs", ".java", ".ps1"}
@@ -83,7 +89,8 @@ def valid_value(kind, value):
         return False
     if kind == "服务地址":
         return valid_service(value)
-    pattern = {"姓名": NAME, "账号": ACCOUNT, "学号": STUDENT, "电话": PHONE}.get(kind)
+    pattern = {"姓名": NAME, "账号": ACCOUNT, "学号": STUDENT, "电话": PHONE,
+               "机构名": REPORT_VALUE, "地名": REPORT_VALUE, "项目代号": PROJECT_CODE}.get(kind)
     return pattern is None or (canonical(value) not in KINDS and pattern.fullmatch(value) is not None)
 
 
@@ -163,10 +170,21 @@ def line_spans(line, allow_loose, suffix):
             yield start, end, kind
 
 
+def plain_field_emphasis(match):
+    text = match[2]
+    label = re.split(r"[:：=＝]", text, maxsplit=1)[0].strip()
+    if field_kind(label):
+        padding = " " * len(match[1])
+        return padding + text + padding
+    return match[0]
+
+
 def text_spans(text, *, allow_loose=True, suffix=".txt", ocr=False):
     offset = 0
     for line in text.splitlines(keepends=True):
         scan = line.rstrip("\r\n").translate(_WIDTH)
+        if suffix in (".md", ".markdown"):
+            scan = re.sub(r"(\*\*|__)([^*_\n]{1,180}?)\1", plain_field_emphasis, scan)
         if ocr:
             # Windows Chinese OCR can read the dash between telephone groups as 一.
             scan = re.sub(r"(?<=[0-9])一(?=[0-9])", "-", scan)

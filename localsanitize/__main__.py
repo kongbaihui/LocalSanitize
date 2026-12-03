@@ -362,7 +362,14 @@ class ReviewWindow:
             raise ReviewError("请先打开文本或 Office 文件。")
         self.status.set("正在本机识别中文实体…")
         self.root.update_idletasks()
-        self.add_hits(entities(self.document))
+        try:
+            candidates = entities(self.document)
+        except ReviewError:
+            self.status.set("中文实体识别未完成，仍可复核已有结果。")
+            raise
+        self.add_hits(candidates)
+        count = sum(map(len, candidates.values()))
+        self.status.set(f"内置模型找到 {count} 处人名、机构名或地名候选。请逐项复核，也可手工补选。")
 
     def load_words(self):
         if self.document is None:

@@ -251,14 +251,21 @@ def detect(doc, words=(), *, ocr=False):
     return {key: merged(hits) for key, hits in matches.items()}
 
 
-def mask_middle(value):
+def mask_middle(value, inner_terms=()):
     """Keep a small identifying edge while concealing at least one character."""
     if len(value) <= 1 or PEM.search(value):
         return "****"
-    if len(value) == 2:
-        return value[:1] + "****"
     edge = 2 if len(value) >= 7 else 1
-    return value[:edge] + "****" + value[-edge:]
+    left = value[:edge]
+    right = value[-edge:] if len(value) > 2 else ""
+    # A shorter selected entity can sit at the edge of a wider one (e.g. a
+    # place inside an organisation). Never preserve that whole nested entity.
+    for term in inner_terms:
+        if term and term in left:
+            left = left.partition(term)[0]
+        if term and term in right:
+            right = right.rpartition(term)[2]
+    return left + "****" + right
 
 
 def replacement_runs(value, hits, replacement):
@@ -271,7 +278,11 @@ def replacement_runs(value, hits, replacement):
         if cursor < hit.start:
             unchanged = value[cursor:hit.start]
             yield unchanged, unchanged, False
-        yield target, replacement(target) if callable(replacement) else replacement, True
+        if replacement is mask_middle:
+            new = mask_middle(target, (value[a:b] for a, b in hit.parts))
+        else:
+            new = replacement(target) if callable(replacement) else replacement
+        yield target, new, True
         cursor = hit.end
     if cursor < len(value):
         yield value[cursor:], value[cursor:], False

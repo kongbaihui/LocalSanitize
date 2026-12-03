@@ -15,4 +15,5 @@ ocr = [
     "winrt-Windows.Foundation.Collections>=3.2,<4; sys_platform == 'win32'",
     "winrt-Windows.Globalization>=3.2,<4; sys_platform == 'win32'",
 ]
-ner = ["jieba==0.42.1"]
+# Kept for existing installation commands. The NER resources ship with the application.
+ner = []
