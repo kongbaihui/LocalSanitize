@@ -16,6 +16,8 @@ class ReviewError(ValueError):
 
 
 MAX_BYTES = 1024 * 1024
+TEXT_SUFFIXES = (".txt", ".log", ".py", ".js", ".ts", ".rs", ".c", ".cpp", ".cs", ".java",
+                 ".sh", ".ps1", ".env", ".ini", ".cfg", ".toml", ".yaml", ".yml", ".md")
 # WinNT.h file attributes for cloud placeholders, absent from Python 3.13's stat.
 RECALL_ON_OPEN = 0x00040000
 RECALL_ON_DATA_ACCESS = 0x00400000
@@ -99,12 +101,22 @@ class Document:
     suffix: str
     bom: bool
     source: Path | None = None
+    layout: object | None = None
 
     @classmethod
     def open(cls, path):
-        suffix = Path(path).suffix.lower()
-        if suffix not in (".txt", ".json"):
-            raise ReviewError("当前支持 .txt 和 .json 文件。")
+        path = local_path(path)
+        suffix = ".env" if path.name.lower() == ".env" else path.suffix.lower()
+        if suffix in (".docx", ".xlsx"):
+            from .office import read_office
+            if path.stat().st_size > 64 << 20:
+                raise ReviewError("Office 输入上限为 64 MiB。")
+            fields, layout = read_office(path.read_bytes(), suffix)
+            if any("\x00" in v for v in fields.values()):
+                raise ReviewError("Office 字段包含无法预览的空字符。")
+            return cls(fields, suffix, False, path, layout)
+        if suffix not in (*TEXT_SUFFIXES, ".json"):
+            raise ReviewError("不支持此文件格式。")
         text, bom = read_utf8(path)
         fields = config_fields(text) if suffix == ".json" else {"正文": text}
         return cls(fields, suffix, bom, Path(path).resolve(strict=True))
@@ -173,8 +185,22 @@ def export(doc, selected, replacement, folder):
     folder = output_directory(folder)
     expected = {key: replace(value, selected[key], replacement) for key, value in doc.fields.items()}
     removed = {value[h.start:h.end] for key, value in doc.fields.items() for h in selected[key]}
-    if not removed:
+    if not removed and doc.layout is None:
         raise ReviewError("请先选择至少一处要处理的内容。")
+    def check_residue(fields):
+        for index, (key, value) in enumerate(fields.items(), 1):
+            if any(term in value or (doc.suffix == ".json" and term in key) for term in removed):
+                raise ReviewError(f"第 {index} 个字段仍有选中原值。请检查重复项、字段名和替换文本。")
+
+    if doc.layout is not None:
+        from .office import office_bytes, read_office
+        data = office_bytes(doc.suffix, expected, doc.layout, doc.fields)
+        def verify_office(saved):
+            fields, layout = read_office(saved, doc.suffix)
+            if fields != expected or layout.sheets != doc.layout.sheets:
+                raise ReviewError("Office 成品解包复检失败。")
+            check_residue(fields)
+        return publish(data, doc.suffix, folder, doc.source, verify_office)
     if doc.suffix == ".json":
         rendered = json.dumps(expected, ensure_ascii=False, indent=2) + "\n"
     else:
@@ -185,11 +211,9 @@ def export(doc, selected, replacement, folder):
         fields = config_fields(actual) if doc.suffix == ".json" else {"正文": actual}
         if fields != expected or actual != rendered:
             raise ReviewError("副本复检失败，已停止交付。")
-        for key, value in fields.items():
-            if any(term in value or (doc.suffix == ".json" and term in key) for term in removed):
-                location = list(fields).index(key) + 1
-                raise ReviewError(f"第 {location} 个字段仍有选中原值。请检查重复项、字段名和替换文本。")
-    return publish(rendered.encode(encoding), doc.suffix, folder, doc.source, verify)
+        check_residue(fields)
+    suffix = ".json" if doc.suffix == ".json" else ".txt"
+    return publish(rendered.encode(encoding), suffix, folder, doc.source, verify)
 
 
 def publish(data, suffix, folder, source, verify, *, stem="sanitized"):

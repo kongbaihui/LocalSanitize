@@ -4,7 +4,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from .engine import Document, Hit, ReviewError, detect, export, merged, output_directory, read_utf8, replace
+from .engine import Document, Hit, ReviewError, TEXT_SUFFIXES, detect, export, merged, output_directory, read_utf8, replace
 from .media import EXTENSIONS, open_pages
 
 
@@ -85,7 +85,7 @@ class ReviewWindow:
         return [hit for hit in self.hits[key] if (key, hit) not in self.kept]
 
     def open_file(self):
-        path = filedialog.askopenfilename(filetypes=[("支持的文件", " ".join("*"+s for s in (".txt", ".json", *EXTENSIONS)))])
+        path = filedialog.askopenfilename(filetypes=[("支持的文件", " ".join("*"+s for s in (*TEXT_SUFFIXES, ".json", ".docx", ".xlsx", *EXTENSIONS)))])
         if not path:
             return
         self.open_path(Path(path))
@@ -192,13 +192,17 @@ class ReviewWindow:
             raise ReviewError("请先打开待处理文件。")
         selected = {key: self.selected(key) for key in self.keys}
         count = sum(map(len, selected.values()))
-        if not count:
+        if not count and self.document.layout is None:
             raise ReviewError("请先选择至少一处要处理的内容。")
         folder = filedialog.askdirectory(title="选择仅本机使用的非同步目录", mustexist=True)
         if not folder:
             return
         output_directory(folder)
-        if not messagebox.askokcancel("确认导出", f"将处理 {count} 处，保留 {len(self.kept)} 处。\n"
+        detail = {
+            ".docx": "将创建纯正文 Word 副本。仅保留预览中的段落文字，表格转为段落。样式、修订、域、图像、页眉页脚、批注及附件均会丢弃。",
+            ".xlsx": "将重建 Excel。只保留已显示的单元格原始值和坐标，工作表重命名。隐藏行列或工作表、公式与缓存、格式、图表、批注和链接均会丢弃。",
+        }.get(self.document.suffix, "")
+        if not messagebox.askokcancel("确认导出", f"将处理 {count} 处，保留 {len(self.kept)} 处。\n{detail}\n"
                                       "请确认已复核各字段，目标目录未启用同步或共享。"):
             return
         target = export(self.document, selected, self.replacement, Path(folder))
