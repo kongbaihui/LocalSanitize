@@ -14,11 +14,16 @@ EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp",
 MAX_PIXELS = 40_000_000
 
 
-class UncoveredGlyphs(ReviewError):
-    def __init__(self, page_index, boxes):
+class PageCheckError(ReviewError):
+    def __init__(self, page_index, detail):
         self.page_index = page_index
+        super().__init__(f"第 {page_index + 1} 页{detail}")
+
+
+class UncoveredGlyphs(PageCheckError):
+    def __init__(self, page_index, boxes):
         self.boxes = boxes
-        super().__init__(f"第 {page_index + 1} 页有 {len(boxes)} 个与已选文字匹配的字框未完全遮盖。")
+        super().__init__(page_index, f"有 {len(boxes)} 个与已选文字匹配的字框未完全遮盖。")
 
 
 def selected_terms(pages):
@@ -50,11 +55,22 @@ class Page:
     scan_failed: bool = False
     text: str = ""
     glyphs: list = field(default_factory=list)
+    has_images: bool = False
+    auto_ready: bool = False
+    bulk_note: str = ""
+
+    @property
+    def ready(self):
+        return self.reviewed or self.auto_ready
+
+    def invalidate(self):
+        self.reviewed = self.auto_ready = False
+        self.bulk_note = ""
 
     def match_text(self, words=()):
         hits = detect(Document({"正文": self.text}, ".txt", False), words)["正文"]
         self.add_text_hits(hits)
-        self.reviewed = False
+        self.invalidate()
 
     def match_entities(self):
         from .entities import entities
@@ -88,20 +104,25 @@ class Page:
             else:
                 missing += 1
         if added or missing:
-            self.reviewed = False
+            self.invalidate()
         return added, missing
 
     def scan(self, language, words=()):
-        self.reviewed = False
+        self.invalidate()
         self.scan_failed = True
         lines = ocr.recognize(self.image, language)
+        self.apply_ocr([group for line in lines for group in ocr_fields(line)], language, words)
+
+    def apply_ocr(self, groups, language, words, entity_hits=None):
         regions = []
-        for line in (group for words_in_line in lines for group in ocr_fields(words_in_line)):
+        for n, line in enumerate(groups):
             labels = [[] for _ in line]
             covered = [False] * len(line)
             for separator in (" ", ""):
                 text = separator.join(word.text for word in line)
                 hits = detect(Document({"行": text}, ".txt", False), words, ocr=True)["行"]
+                if separator == "" and entity_hits is not None:
+                    hits.extend(entity_hits.get(n, ()))
                 cursor = 0
                 for i, word in enumerate(line):
                     end = cursor + len(word.text)
@@ -128,15 +149,23 @@ class Page:
                 image.paste((0, 0, 0), region.box)
         return image
 
-    def uncovered_glyphs(self, image, terms):
-        """Check each distinct matching glyph against the supplied RGB pixels."""
+    def check_text_coverage(self, image, terms):
+        """Locate visible matching glyphs and report matches with missing positions."""
         boxes = set()
+        missing = False
         for term in terms:
             for start, end in literal_occurrences(self.text, term):
-                boxes.update(self.glyphs[start:end])
-        boxes.discard(None)
+                for char, box in zip(term, self.glyphs[start:end], strict=True):
+                    if box:
+                        boxes.add(box)
+                    elif not char.isspace():
+                        missing = True
         visible = (box for box in boxes if image.crop(box).getbbox() is not None)
-        return sorted(visible, key=lambda b: (b[1], b[0], b[3], b[2]))
+        return sorted(visible, key=lambda b: (b[1], b[0], b[3], b[2])), missing
+
+    def uncovered_glyphs(self, image, terms):
+        visible, _ = self.check_text_coverage(image, terms)
+        return visible
 
 
 def _budget(width, height, count, total):
@@ -161,6 +190,7 @@ def _render_pdf(data, scale, *, read_text=False):
                 with closing(page.render(scale=scale, draw_annots=True)) as bitmap:
                     review = Page(bitmap.to_pil().convert("RGB"))
                     if read_text:
+                        review.has_images = next(page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]), None) is not None
                         with closing(page.get_textpage()) as textpage:
                             count = textpage.count_chars()
                             characters += count
@@ -246,8 +276,8 @@ def _pdf_bytes(images):
 def export_pages(source, pages, folder):
     from PIL import Image
     source = Path(source)
-    if not pages or not all(p.reviewed for p in pages):
-        raise ReviewError("请逐页确认文字、签名、人脸和二维码等可见区域。")
+    if not pages or not all(p.ready for p in pages):
+        raise ReviewError("仍有待复核页面，请先运行全文一键脱敏或确认待复核页。")
     images = [p.preview() for p in pages]
     use_pdf = source.suffix.lower() == ".pdf" or len(pages) > 1
     if use_pdf:
@@ -281,16 +311,18 @@ def export_pages(source, pages, folder):
         for i, (actual, expected, page) in enumerate(zip(decoded, images, pages, strict=True), 1):
             if actual.size != expected.size or actual.tobytes() != expected.tobytes():
                 raise ReviewError(f"第 {i} 页像素复检失败。")
-            uncovered = page.uncovered_glyphs(actual, native_terms)
+            uncovered, missing = page.check_text_coverage(actual, native_terms)
             if uncovered:
                 raise UncoveredGlyphs(i - 1, uncovered)
+            if missing and page.auto_ready:
+                raise PageCheckError(i - 1, "有已选文字缺少字框，请在原图检查并补选。")
             # A value selected on one page can also occur on an unscanned page.
             for language in (scan_languages if terms else ([page.language] if page.language else [])):
                 try:
                     lines = ocr.recognize(actual, language)
                 except ReviewError as exc:
-                    raise ReviewError(f"第 {i} 页导出复检未完成。{exc}") from None
+                    raise PageCheckError(i - 1, f"导出复检未完成。{exc}") from None
                 text = compact(" ".join(word.text for line in lines for word in line))
                 if any(term in text for term in terms):
-                    raise ReviewError(f"第 {i} 页 OCR 复检仍有已选文字。")
+                    raise PageCheckError(i - 1, " OCR 复检仍有已选文字。")
     return publish(data, ".pdf" if use_pdf else ".png", folder, source, verify)
