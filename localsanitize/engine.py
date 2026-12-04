@@ -119,7 +119,8 @@ class Document:
 
     @classmethod
     def open(cls, path):
-        path = local_path(path)
+        source = Path(path).absolute()
+        path = local_path(source)
         suffix = ".env" if path.name.lower() == ".env" else path.suffix.lower()
         if suffix in (".docx", ".xlsx"):
             from .office import read_office
@@ -128,12 +129,12 @@ class Document:
             fields, layout = read_office(path.read_bytes(), suffix)
             if any("\x00" in v for v in fields.values()):
                 raise ReviewError("Office 字段包含无法预览的空字符。")
-            return cls(fields, suffix, False, path, layout)
+            return cls(fields, suffix, False, source, layout)
         if suffix not in (*TEXT_SUFFIXES, ".json"):
             raise ReviewError("不支持此文件格式。")
         text, bom = read_utf8(path)
         fields = config_fields(text) if suffix == ".json" else {"正文": text}
-        return cls(fields, suffix, bom, Path(path).resolve(strict=True))
+        return cls(fields, suffix, bom, source)
 
 
 @dataclass(frozen=True, order=True)
@@ -355,12 +356,27 @@ def export(doc, selected, replacement, folder):
     return publish(rendered.encode(encoding), suffix, folder, doc.source, verify)
 
 
-def publish(data, suffix, folder, source, verify, *, stem="sanitized"):
+def publish(data, suffix, folder, source, verify, *, stem=None):
     folder = output_directory(folder)
+    if stem is None:
+        stem = "sanitized"
+        if source is not None:
+            source = Path(source).absolute()
+            stem = source.stem
+            if source.suffix.lower() == suffix.lower():
+                suffix = source.suffix
+    if os.name == "nt" and os.path.isreserved(stem + suffix):
+        raise ReviewError("原文件名无法用作副本名称。")
+
     def targets():
+        # Leave room for the converted extension and collision number on the target volume.
+        base = stem
+        encoding, limit = ("utf-16-le", 510) if os.name == "nt" else ("utf-8", 255)
         for number in range(1, 100_001):
-            name = stem if number == 1 else f"{stem}-{number}"
-            path = folder / (name + suffix)
+            ending = suffix if number == 1 else f"-{number}{suffix}"
+            while base and len((base + ending).encode(encoding, "surrogatepass")) > limit:
+                base = base[:-1]
+            path = folder / (base + ending)
             if path != source:
                 yield path
         raise ReviewError("目标目录同名文件过多，请选择其他目录。")

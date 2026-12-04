@@ -278,7 +278,7 @@ class ReviewWindow:
 
     def media_saved(self, target, handled, kept, manual):
         self.status.set(f"复检通过 · {target.name}。已处理 {handled} 处，保留 {kept} 处。仅人工复核 {manual} 页。")
-        self.record(handled, kept, manual)
+        self.export_completed(target, handled, kept, manual)
 
     def media_closed(self):
         if self.batch and self.active is not None and self.batch.items[self.active].state == "复核中":
@@ -347,7 +347,11 @@ class ReviewWindow:
             self.batch.items[self.active].state = "导出失败"
             self.sync_queue()
 
-    def record(self, handled, kept, manual):
+    def show_export_success(self, target):
+        messagebox.showinfo("导出成功", f"文件已保存到\n{target}", parent=self.root)
+
+    def export_completed(self, target, handled, kept, manual):
+        self.show_export_success(target)
         if self.batch and self.active is not None:
             item = self.batch.items[self.active]
             item.state, item.handled, item.kept, item.manual_pages = "已导出", handled, kept, manual
@@ -358,6 +362,7 @@ class ReviewWindow:
         if folder:
             path = self.batch.report(folder)
             self.status.set(f"已保存批次摘要 · {path.name}")
+            self.show_export_success(path)
 
     def end_batch(self):
         if not messagebox.askokcancel("结束批次", "结束后将释放替换映射和复核记录。需要留存计数时请先保存摘要。"):
@@ -580,7 +585,7 @@ class ReviewWindow:
             raise
         self.status.set(f"复检通过 · 已生成 {target.name}。已处理 {count} 处，保留 {len(self.kept)} 处。"
                         "选中原值残留 0 处，请继续审阅上下文。")
-        self.record(count, len(self.kept), 0)
+        self.export_completed(target, count, len(self.kept), 0)
 
 
 def main():
