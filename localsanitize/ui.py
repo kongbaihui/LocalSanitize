@@ -2,6 +2,9 @@
 
 import tkinter as tk
 from tkinter import font, ttk
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from queue import Empty, SimpleQueue
+from threading import Event
 
 
 PAPER = "#f5f4ee"
@@ -13,6 +16,61 @@ GREEN = "#175441"
 PALE = "#e3ecdf"
 MARK = "#ffe0a2"
 BODY = "Microsoft YaHei UI"
+
+
+def run_task(parent, title, work, finished, on_event=None):
+    """Keep the workspace responsive. Only the UI thread touches Tk widgets."""
+    pane = ttk.Frame(parent, padding=20)
+    pane.place(x=0, y=0, relwidth=1, relheight=1)
+    pane.lift()
+    box = ttk.Frame(pane)
+    box.place(relx=.5, rely=.45, anchor="center")
+    ttk.Label(box, text=title, style="Title.TLabel").pack()
+    detail = ttk.Label(box, text="准备中…", wraplength=420)
+    detail.pack(pady=10)
+    cancelled = Event()
+    updates = SimpleQueue()
+    def cancel():
+        cancelled.set()
+        detail.configure(text="正在停止，已保存的副本会保留。")
+    button = ttk.Button(box, text="取消处理", command=cancel)
+    button.pack()
+    button.bind("<Tab>", lambda _: "break")
+    button.bind("<Shift-Tab>", lambda _: "break")
+    pane.update_idletasks()
+    button.focus_set()
+    pane.grab_set()
+    root = parent.winfo_toplevel()
+    original_close = root.protocol("WM_DELETE_WINDOW")
+    root.protocol("WM_DELETE_WINDOW", pane.register(cancel))
+    def progress(text, event=None):
+        if text is not None and cancelled.is_set():
+            raise CancelledError()
+        updates.put((text, event))
+    pool = ThreadPoolExecutor(max_workers=1)
+    job = pool.submit(work, progress)
+    def poll():
+        done = job.done()
+        latest = None
+        try:
+            while True:
+                text, event = updates.get_nowait()
+                if text is not None:
+                    latest = text
+                if event is not None and on_event:
+                    on_event(event)
+        except Empty:
+            pass
+        if not done:
+            if latest is not None and not cancelled.is_set():
+                detail.configure(text=latest)
+            pane.after(80, poll)
+            return
+        pool.shutdown(wait=False)
+        root.protocol("WM_DELETE_WINDOW", original_close)
+        pane.destroy()
+        finished(job, cancelled.is_set())
+    pane.after(40, poll)
 
 
 def display_scale(widget):

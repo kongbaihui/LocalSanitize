@@ -37,15 +37,19 @@ def highlight_rendered(left, right):
         view.tag_raise("sel")
 
 
-def window(parent, title):
-    win = tk.Toplevel(parent)
-    win.title(title)
-    win.configure(background=ui.PAPER)
-    ui.window_size(win, 1180, 700)
-    win.transient(parent)
-    win.bind("<Escape>", lambda _: win.destroy())
+def comparison_panel(parent):
+    win = ttk.Frame(parent)
+    win.place(x=0, y=0, relwidth=1, relheight=1)
+    win.lift()
+    root = parent.winfo_toplevel()
+    binding = root.bind("<Escape>", lambda _: win.destroy() if not root.grab_current() else None, add="+")
+    def release(event):
+        if event.widget == win:
+            root.unbind("<Escape>", binding)
+    win.bind("<Destroy>", release)
     bar = ttk.Frame(win, padding=(16, 10))
     bar.pack(fill="x")
+    ttk.Button(bar, text="返回复核", command=win.destroy).pack(side="right")
     body = ttk.Frame(win, padding=(12, 0, 12, 12))
     body.pack(fill="both", expand=True)
     body.rowconfigure(0, weight=1)
@@ -64,7 +68,7 @@ def window(parent, title):
 class TextComparison:
     def __init__(self, owner):
         self.owner = owner
-        self.win, bar, panes = window(owner.root, "左右对比 · LocalSanitize")
+        self.win, bar, panes = comparison_panel(owner.frame)
         source_format = owner.document.suffix in (".md", ".markdown", ".html", ".htm")
         self.format = tk.StringVar(self.win, value="Markdown 预览" if source_format else "源码")
         for name in ("源码", "Markdown 预览"):
@@ -91,7 +95,7 @@ class TextComparison:
             horizontal.grid(row=2, column=0, sticky="ew")
             view.configure(xscrollcommand=horizontal.set)
             view.tag_configure("change", background=ui.PALE if i else ui.MARK, foreground=ui.INK)
-        self.win.bind("<Destroy>", self.closed)
+        self.win.bind("<Destroy>", self.closed, add="+")
         self.refresh()
 
     def closed(self, event):
@@ -152,9 +156,8 @@ class TextComparison:
 def compare_page(parent, page, number):
     from PIL import ImageTk
     preview = page.preview()
-    win, bar, panes = window(parent, "页面左右对比 · LocalSanitize")
+    win, bar, panes = comparison_panel(parent)
     ttk.Label(bar, text=f"第 {number} 页", style="Title.TLabel").pack(side="left")
-    ttk.Button(bar, text="返回复核", command=win.destroy).pack(side="right")
     for pane, image in zip(panes, (page.image, preview)):
         canvas = tk.Canvas(pane, background=ui.PAPER, width=1, height=1, highlightthickness=0)
         canvas.grid(row=1, column=0, sticky="nsew")
@@ -165,9 +168,3 @@ def compare_page(parent, page, number):
             view.delete("all")
             view.create_image(event.width // 2, event.height // 2, image=view.photo)
         canvas.bind("<Configure>", fit)
-    # The editor owns a local grab. Return it after dismissing this read-only view.
-    win.grab_set()
-    def restore(event):
-        if event.widget == win and parent.winfo_exists():
-            parent.grab_set()
-    win.bind("<Destroy>", restore)

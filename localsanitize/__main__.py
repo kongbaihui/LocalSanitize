@@ -5,7 +5,7 @@ from itertools import islice
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import ui
+from . import ocr, ui
 
 from .engine import (Document, Hit, ReviewError, TEXT_SUFFIXES, detect, export, literal_occurrences,
                      mask_middle, merged, output_directory, read_utf8, replace)
@@ -26,6 +26,8 @@ class ReviewWindow:
         self.active = None
         self.aliases = Aliases()
         self.document = None
+        self.media = None
+        self.batch_running = False
         self.hits = {}
         self.manual = {}  # Field -> {manual hit: addition number}, including multi-field additions.
         self.addition = 0
@@ -53,11 +55,18 @@ class ReviewWindow:
 
         self.sidebar = ttk.Frame(root, padding=(14, 18, 0, 12))
         ttk.Label(self.sidebar, text="批次文件", style="Title.TLabel").pack(anchor="w")
-        self.queue = tk.Listbox(self.sidebar, width=19, exportselection=False, relief="flat",
+        queue_frame = ttk.Frame(self.sidebar)
+        queue_frame.pack(fill="both", expand=True, pady=8)
+        self.queue = tk.Listbox(queue_frame, width=19, exportselection=False, relief="flat",
                                 highlightthickness=1, highlightbackground=ui.LINE, highlightcolor=ui.GREEN)
-        self.queue.pack(fill="both", expand=True, pady=8)
+        scroll = ttk.Scrollbar(queue_frame, command=self.queue.yview)
+        self.queue.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.queue.pack(side="left", fill="both", expand=True)
         self.queue.bind("<Return>", lambda _: self.choose_item())
         self.queue.bind("<Double-Button-1>", lambda _: self.choose_item())
+        self.batch_button = ttk.Button(self.sidebar, text="整批脱敏并导出", style="Primary.TButton", command=self.run_batch)
+        self.batch_button.pack(fill="x", pady=(0, 5))
         for label, action in (("打开或重试", self.choose_item), ("跳过当前文件", self.skip),
                               ("保存摘要", self.report), ("结束批次", self.end_batch)):
             ttk.Button(self.sidebar, text=label, command=action).pack(fill="x", pady=2)
@@ -76,8 +85,8 @@ class ReviewWindow:
         status.grid(row=0, column=0, sticky="ew", padx=(0, 12))
         status.bind("<Configure>", lambda event: status.configure(wraplength=max(1, event.width)))
         ttk.Label(footer, text="本机处理  ·  原件只读", style="Quiet.TLabel").grid(row=0, column=1)
-        root.bind("<Control-o>", lambda _: self.open_file())
-        root.bind("<Control-z>", self.undo_mark)
+        root.bind("<Control-o>", lambda _: self.open_file() if not root.grab_current() else "break")
+        root.bind("<Control-z>", self.undo_current)
         self.refresh()
         self.first_open.focus_set()
 
@@ -237,6 +246,11 @@ class ReviewWindow:
             self.comparison.win.lift()
             self.comparison.win.focus_set()
 
+    def undo_current(self, event):
+        if not self.root.grab_current():
+            return self.media.undo_box(event) if self.media else self.undo_mark(event)
+        return "break"
+
     def open_file(self):
         path = filedialog.askopenfilename(filetypes=FILE_TYPES)
         if not path or (self.batch and not self.end_batch()):
@@ -244,6 +258,9 @@ class ReviewWindow:
         self.open_path(Path(path))
 
     def clear_document(self):
+        if self.media:
+            self.media.frame.destroy()
+            self.media = None
         self.document = None
         self.hits = {}
         self.manual.clear()
@@ -262,8 +279,8 @@ class ReviewWindow:
         if path.suffix.lower() in EXTENSIONS:
             from .page_review import PageReview
             pages = open_pages(path)
-            self.status.set(f"已打开 {len(pages)} 页供逐页复核。")
-            PageReview(self.root, path, pages, self.media_saved, self.save_failed, self.media_closed)
+            self.media = PageReview(self.frame, path, pages, self.media_saved, self.save_failed, self.status)
+            self.refresh()
             return
         document = Document.open(path)
         self.hits = detect(document)
@@ -280,26 +297,86 @@ class ReviewWindow:
         self.status.set(f"复检通过 · {target.name}。已处理 {handled} 处，保留 {kept} 处。仅人工复核 {manual} 页。")
         self.export_completed(target, handled, kept, manual)
 
-    def media_closed(self):
-        if self.batch and self.active is not None and self.batch.items[self.active].state == "复核中":
-            self.batch.items[self.active].state = "待复核"
-            self.sync_queue()
-
     def start_batch(self):
         paths = filedialog.askopenfilenames(filetypes=FILE_TYPES)
         if not paths or (self.batch and not self.end_batch()):
             return
         self.batch = Batch(paths)
+        self.active = None
+        self.clear_document()
         self.sidebar.grid(row=2, column=0, sticky="ns")
-        self.activate(0)
+        self.sync_queue()
+        self.status.set(f"已选择 {len(self.batch.items)} 个文件。可整批导出，也可双击文件复核。")
 
-    def sync_queue(self):
+    def run_batch(self):
+        if not self.batch or self.batch_running or (self.media and self.media.bulk_running):
+            return
+        batch = self.batch
+        indices = [i for i, item in enumerate(batch.items) if item.state not in ("已导出", "已跳过", "无待处理项")]
+        if not indices:
+            self.status.set("本批次没有待处理的文件。")
+            return
+        folder = filedialog.askdirectory(parent=self.root, title="选择整批副本的本地输出目录", mustexist=True)
+        if not folder:
+            return
+        folder = output_directory(folder)
+        detail = f"将处理 {len(indices)} 个文件的全部页面或字段。复检通过后保存到\n{folder}\n\n"
+        kinds = {batch.items[i].path.suffix.lower() for i in indices}
+        if kinds.intersection(EXTENSIONS):
+            detail += "图片导出为 PNG，多页文件及 PDF 导出为图像 PDF。PDF 文字层、链接及附件将移除。签名、人脸等需手工框选。\n"
+        if kinds.difference(EXTENSIONS):
+            detail += f"文本与 Office 字段使用「{self.strategy.get()}」。\n"
+        if kinds.intersection((".docx", ".xlsx")):
+            detail += "Word 仅保留正文，表格转为段落；Excel 仅保留可见单元格的值。样式、公式、图片和附件将移除。\n"
+        if not messagebox.askokcancel("整批脱敏并导出", detail + "需人工复核的文件会留在队列中。", parent=self.root):
+            return
+        installed = ocr.languages()
+        language = next((v for v in installed if v.startswith("zh")), next(iter(installed), ""))
+        current = {}
+        if self.media:
+            language = self.media.language.get()
+            current = dict(pages=self.media.pages, words=self.media.words)
+        elif self.document:
+            kept = {}
+            for key, hit in self.kept:
+                kept.setdefault(key, []).append(hit)
+            current = dict(text_review=(self.document, {k: self.selected(k) for k in self.keys}, kept))
+        replacement, active = self.replacement, self.active
+        self.batch_running = True
+        def work(progress):
+            return batch.process(indices, folder, replacement, language, progress, active, current)
+        def update_queue(event):
+            index, result = event
+            if result is not None:
+                batch.items[index] = result
+            self.sync_queue(processing=index if result is None else None)
+        def finished(job, cancelled):
+            self.batch_running = False
+            results = job.result()
+            if active in results and results[active].state in ("已导出", "无待处理项"):
+                self.active = None
+                self.clear_document()
+            self.sync_queue()
+            saved = sum(item.state == "已导出" for item in results.values())
+            empty = sum(item.state == "无待处理项" for item in results.values())
+            pending = len(results) - saved - empty
+            summary = f"已导出 {saved} 个，需复核或失败 {pending} 个，无待处理项 {empty} 个。"
+            if cancelled:
+                summary += f" 本次未处理 {len(indices) - len(results)} 个。"
+            self.status.set(summary)
+            title = "整批处理已停止" if cancelled else "整批处理完成" if pending or not saved else "导出成功"
+            messagebox.showinfo(title, f"{summary}\n\n输出目录\n{folder}", parent=self.root)
+        ui.run_task(self.frame, "整批脱敏并导出", work, finished, update_queue)
+
+    def sync_queue(self, processing=None):
         self.queue.delete(0, "end")
-        for i, item in enumerate(self.batch.items, 1):
-            self.queue.insert("end", f"{i}. {item.state}  {item.path.name}")
-        if self.active is not None:
-            self.queue.selection_set(self.active)
-            self.queue.see(self.active)
+        for i, item in enumerate(self.batch.items):
+            state = "处理中" if i == processing else item.state
+            self.queue.insert("end", f"{i+1}. {state}  {item.path.name}")
+        index = self.active if processing is None else processing
+        if index is not None:
+            self.queue.selection_set(index)
+            self.queue.see(index)
 
     def activate(self, index):
         self.active = index
@@ -308,6 +385,10 @@ class ReviewWindow:
         self.sync_queue()
         try:
             self.open_path(item.path)
+            if self.media and item.page_index is not None:
+                self.media.redact_all(focus_page=item.page_index)
+            if item.note:
+                self.status.set(item.note)
         except (OSError, ReviewError):
             item.state = "读取失败"
             self.sync_queue()
@@ -321,10 +402,18 @@ class ReviewWindow:
         if self.batch.items[index].state == "已导出":
             self.status.set("该文件已经导出。")
             return
-        if self.active is not None and self.batch.items[self.active].state in ("复核中", "导出失败"):
+        if self.active == index and (self.document or self.media):
+            item = self.batch.items[index]
+            if self.media and item.page_index is not None:
+                self.media.redact_all(focus_page=item.page_index)
+            if item.note:
+                self.status.set(item.note)
+            return
+        if self.active is not None and (self.document or self.media):
             if not messagebox.askokcancel("重新打开文件", "当前尚未导出的复核决定会清除。继续吗？"):
                 return
-            self.batch.items[self.active].state = "待复核"
+            if self.batch.items[self.active].state == "复核中":
+                self.batch.items[self.active].state = "待复核"
         self.activate(index)
 
     def advance(self):
@@ -413,11 +502,15 @@ class ReviewWindow:
 
     def refresh(self):
         key = self.key
-        if self.document is not None or self.batch:
+        if self.document is not None or self.media or self.batch:
             self.file_actions.pack(side="right")
         else:
             self.file_actions.pack_forget()
-        if self.document is not None:
+        if self.media:
+            self.workspace.grid_remove()
+            self.welcome.grid_remove()
+            self.save_button.pack_forget()
+        elif self.document is not None:
             self.welcome.grid_remove()
             self.workspace.grid(row=0, column=0, sticky="nsew")
             self.save_button.pack(side="left", padx=(10, 0))
@@ -427,7 +520,7 @@ class ReviewWindow:
             self.welcome.grid(row=0, column=0, sticky="nsew")
             if self.batch:
                 self.welcome_title.configure(text="批次复核")
-                self.welcome_note.configure(text="从左侧选择文件继续复核，也可以保存批次摘要。")
+                self.welcome_note.configure(text="点击左侧「整批脱敏并导出」处理全部文件，或双击一个文件复核。")
                 self.open_choices.pack_forget()
             else:
                 self.welcome_title.configure(text="开始文件复核")

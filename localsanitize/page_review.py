@@ -1,9 +1,6 @@
 """Pixel review workspace shared by photographs, scans and PDF pages."""
 
-from concurrent.futures import CancelledError, ThreadPoolExecutor
 from math import ceil, floor
-from queue import Empty, SimpleQueue
-from threading import Event
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -13,31 +10,32 @@ from .media import PageCheckError, Region, UncoveredGlyphs, UncoveredOCR, export
 
 
 class PageReview:
-    def __init__(self, parent, source, pages, on_saved, on_failed, on_cancelled):
+    def __init__(self, parent, source, pages, on_saved, on_failed, status):
         from PIL import ImageTk
         self.photo_type = ImageTk.PhotoImage
         self.source, self.pages, self.on_saved = source, pages, on_saved
-        self.on_failed, self.on_cancelled = on_failed, on_cancelled
-        self.win = tk.Toplevel(parent)
-        self.win.configure(background=ui.PAPER)
-        self.win.title(f"逐页复核 · {source.name}")
-        ui.window_size(self.win, 1000, 680)
-        self.win.transient(parent)
-        self.win.grab_set()
+        self.on_failed = on_failed
+        self.frame = ttk.Frame(parent)
+        self.frame.grid(row=0, column=0, sticky="nsew")
         self.words = ()
         self.preview = tk.BooleanVar()
         self.zoom = tk.StringVar(value="适合窗口")
         self.language = tk.StringVar()
-        self.status = tk.StringVar()
+        self.status = status
         self.show_all = tk.BooleanVar()
         self.visible = []
         self.uncovered = []
         self.drag = None
         self.photo = None
         self.bulk_running = False
-        self.win.protocol("WM_DELETE_WINDOW", self.close)
-
-        bar = ttk.Frame(self.win, padding=10)
+        actions = ttk.Frame(self.frame, padding=(0, 0, 0, 6))
+        actions.pack(fill="x")
+        ttk.Button(actions, text="复检并导出", command=self.save, style="Primary.TButton").pack(side="right")
+        ttk.Button(actions, text="确认本页", command=self.confirm).pack(side="right", padx=4)
+        self.bulk_button = ttk.Button(actions, text="全文一键脱敏", command=self.redact_all)
+        self.bulk_button.pack(side="right")
+        ttk.Label(actions, text=source.name, width=1, style="Title.TLabel").pack(side="left", fill="x", expand=True)
+        bar = ttk.Frame(self.frame, padding=(0, 0, 0, 6))
         bar.pack(fill="x")
         self.selector = ttk.Combobox(bar, state="readonly", width=16)
         self.selector.pack(side="left")
@@ -49,11 +47,7 @@ class PageReview:
             ttk.Radiobutton(bar, text=label, variable=self.preview, value=preview, style="Tab.Toolbutton",
                             command=self.draw).pack(side="left")
         ttk.Button(bar, text="左右对比", command=self.compare).pack(side="left", padx=4)
-        ttk.Button(bar, text="复检并导出", command=self.save, style="Primary.TButton").pack(side="right")
-        ttk.Button(bar, text="确认本页", command=self.confirm).pack(side="right", padx=5)
-        self.bulk_button = ttk.Button(bar, text="全文一键脱敏", command=self.redact_all)
-        self.bulk_button.pack(side="right")
-        body = ttk.Panedwindow(self.win, orient="horizontal")
+        body = ttk.Panedwindow(self.frame, orient="horizontal")
         body.pack(fill="both", expand=True, padx=10)
         view = ttk.Frame(body)
         side = ttk.Frame(body, style="Surface.TFrame", padding=12)
@@ -101,14 +95,10 @@ class PageReview:
         self.listing.bind("<space>", lambda _: self.toggle())
         self.listing.bind("<<ListboxSelect>>", self.select_regions)
         self.listing.bind("<Delete>", self.remove_selected_boxes)
-        self.win.bind("<Control-z>", self.undo_box)
         self.remove_button = ttk.Button(side, text="移除手工框", command=self.remove_selected_boxes)
         self.remove_button.pack(side="bottom", fill="x", before=results)
         self.cover_button = ttk.Button(side, text="补遮本页提示位置", command=self.cover_uncovered)
         ttk.Button(side, text="切换遮除 / 保留", command=self.toggle).pack(side="bottom", fill="x", before=results)
-        status = ttk.Label(self.win, textvariable=self.status, style="Quiet.TLabel", padding=10)
-        status.pack(side="bottom", fill="x", before=body)
-        status.bind("<Configure>", lambda event: status.configure(wraplength=max(1, event.width - 20)))
         self.update_selector(0)
         self.refresh()
 
@@ -118,7 +108,7 @@ class PageReview:
 
     def compare(self):
         from .comparison import compare_page
-        compare_page(self.win, self.page, self.selector.current() + 1)
+        compare_page(self.frame, self.page, self.selector.current() + 1)
 
     def update_selector(self, index):
         self.selector.configure(values=[f"第 {i} 页 · {'已自动处理' if p.auto_ready else '已人工确认' if p.reviewed else '待复核'}"
@@ -184,7 +174,7 @@ class PageReview:
                     x, y, end, base = r.box
                     tile.paste((0, 0, 0), (x-left, y-top, end-left, base-top))
         self.photo = self.photo_type(tile.resize((max(1, round(tile.width*self.sx)),
-                                                 max(1, round(tile.height*self.sy)))), master=self.win)
+                                                 max(1, round(tile.height*self.sy)))), master=self.frame)
         self.canvas.delete("all")
         self.canvas.create_image(left*self.sx, top*self.sy, anchor="nw", image=self.photo)
         if not self.preview.get():
@@ -274,7 +264,7 @@ class PageReview:
         return "break"
 
     def dictionary(self):
-        path = filedialog.askopenfilename(parent=self.win, filetypes=[("UTF-8 词典", "*.txt")])
+        path = filedialog.askopenfilename(parent=self.frame.winfo_toplevel(), filetypes=[("UTF-8 词典", "*.txt")])
         if path:
             text, _ = read_utf8(path)
             self.words = tuple(w.strip() for w in text.splitlines() if w.strip())
@@ -285,7 +275,7 @@ class PageReview:
 
     def tag_entities(self):
         self.status.set("正在本机识别本页文字层的人名、机构名和地名…")
-        self.win.update_idletasks()
+        self.frame.update_idletasks()
         try:
             added, missing = self.page.match_entities()
         finally:
@@ -294,10 +284,10 @@ class PageReview:
         self.status.set(f"文字层实体识别完成，新增 {added} 个选区。{note}请复核本页。")
 
     def scan(self):
-        if self.page.language and not messagebox.askokcancel("重新识别", "将重新生成本页 OCR 选区，保留手工框选。", parent=self.win):
+        if self.page.language and not messagebox.askokcancel("重新识别", "将重新生成本页 OCR 选区，保留手工框选。", parent=self.frame.winfo_toplevel()):
             return
         self.status.set("正在本机识别本页…")
-        self.win.update_idletasks()
+        self.frame.update_idletasks()
         try:
             self.page.scan(self.language.get(), self.words)
         finally:
@@ -321,11 +311,11 @@ class PageReview:
                     self.show_uncovered(self.selector.current(), boxes, from_ocr=True)
                     return
         if any(r.partial_word and not r.decided for r in self.page.regions) and not messagebox.askokcancel(
-            "确认混合词框", "有 OCR 词框同时包含敏感值和其他文字。已在原图补选敏感部分，或决定保留吗？", parent=self.win
+            "确认混合词框", "有 OCR 词框同时包含敏感值和其他文字。已在原图补选敏感部分，或决定保留吗？", parent=self.frame.winfo_toplevel()
         ):
             return
         if self.page.scan_failed and not messagebox.askokcancel(
-            "确认人工复核", "本页 OCR 未完成。已用原图逐项核对并补选全部需遮除区域吗？", parent=self.win
+            "确认人工复核", "本页 OCR 未完成。已用原图逐项核对并补选全部需遮除区域吗？", parent=self.frame.winfo_toplevel()
         ):
             return
         if self.page.text:
@@ -352,7 +342,7 @@ class PageReview:
         self.refresh()
         self.uncovered = boxes
         self.cover_button.pack(side="bottom", fill="x", before=self.remove_button)
-        self.win.update_idletasks()
+        self.frame.update_idletasks()
         x, y, r, b = boxes[0]
         w, h = self.page.image.size
         self.canvas.xview_moveto(max(0, ((x + r)/2 - self.canvas.winfo_width()/(2*self.sx))/w))
@@ -369,51 +359,19 @@ class PageReview:
             self.refresh()
             self.status.set("已补遮提示位置。请查看副本预览，再确认本页。")
 
-    def redact_all(self):
+    def redact_all(self, focus_page=None):
         from .bulk import prepare_pages
         if self.bulk_running:
             return
-        dialog = tk.Toplevel(self.win)
-        dialog.title("全文一键脱敏")
-        dialog.transient(self.win)
-        dialog.grab_set()
-        body = ttk.Frame(dialog, padding=16)
-        body.pack()
-        label = ttk.Label(body, text="正在本机识别敏感文字…", width=44)
-        label.pack(anchor="w")
-        updates = SimpleQueue()
-        cancelled = Event()
-        def cancel():
-            cancelled.set()
-            label.configure(text="正在取消，将保留开始前的选区。")
-        ttk.Button(body, text="取消", command=cancel).pack(anchor="e", pady=(10, 0))
-        dialog.protocol("WM_DELETE_WINDOW", cancel)
-        self.win.protocol("WM_DELETE_WINDOW", cancel)
         total = len(self.pages)
-        def progress(index, stage):
-            if cancelled.is_set():
-                raise CancelledError()
-            updates.put(f"{stage} · 第 {index + 1} / {total} 页")
+        language = self.language.get()
         self.bulk_running = True
-        pool = ThreadPoolExecutor(max_workers=1)
-        job = pool.submit(prepare_pages, self.pages, self.language.get(), self.words, progress)
-        def poll():
-            if not job.done():
-                try:
-                    while True:
-                        message = updates.get_nowait()
-                        if not cancelled.is_set():
-                            label.configure(text=message)
-                except Empty:
-                    pass
-                dialog.after(100, poll)
-                return
-            pool.shutdown(wait=False)
+        def work(progress):
+            return prepare_pages(self.pages, language, self.words,
+                                 lambda index, stage: progress(f"{stage} · 第 {index + 1} / {total} 页"))
+        def finished(job, cancelled):
             self.bulk_running = False
-            dialog.destroy()
-            self.win.grab_set()
-            self.win.protocol("WM_DELETE_WINDOW", self.close)
-            if cancelled.is_set():
+            if cancelled:
                 self.status.set("已取消全文脱敏，保留原有选区。")
                 return
             try:
@@ -422,7 +380,8 @@ class PageReview:
                 self.status.set("全文脱敏未完成，保留原有选区。")
                 raise
             pending = [i for i, page in enumerate(self.pages) if not page.ready]
-            self.update_selector(pending[0] if pending else 0)
+            index = pending[0] if pending else min(focus_page or 0, total - 1)
+            self.update_selector(index)
             self.preview.set(not pending)
             self.refresh()
             if pending:
@@ -431,18 +390,18 @@ class PageReview:
             else:
                 self.status.set(f"全部 {total} 页已运行规则和 Jiagu NER，可直接复检并导出。"
                                 "签名、人脸、二维码可在原图补选。")
-        dialog.after(50, poll)
+        ui.run_task(self.frame, "全文一键脱敏", work, finished)
 
     def save(self):
         if not all(p.ready for p in self.pages):
             raise ReviewError("仍有待复核页面，请先运行全文一键脱敏或确认待复核页。")
-        folder = filedialog.askdirectory(parent=self.win, mustexist=True, title="选择本机非同步目录")
+        folder = filedialog.askdirectory(parent=self.frame.winfo_toplevel(), mustexist=True, title="选择本机非同步目录")
         if not folder:
             return
         automatic = sum(p.auto_ready for p in self.pages)
         if not messagebox.askokcancel("导出像素副本", f"自动处理 {automatic} 页，人工确认 {len(self.pages) - automatic} 页。"
                                       "副本只保留页面像素。PDF 的文字层、表单、附件、链接及元数据将移除。"
-                                      "单帧图像导出 PNG，多页内容导出图像 PDF。已选 OCR 原值将使用本次识别语言逐页复查。请确认目录未同步或共享。", parent=self.win):
+                                      "单帧图像导出 PNG，多页内容导出图像 PDF。已选 OCR 原值将使用本次识别语言逐页复查。请确认目录未同步或共享。", parent=self.frame.winfo_toplevel()):
             return
         try:
             target = export_pages(self.source, self.pages, folder)
@@ -466,12 +425,4 @@ class PageReview:
         handled = sum(r.selected for p in self.pages for r in p.regions)
         kept = sum(not r.selected and r.candidate for p in self.pages for r in p.regions)
         manual = sum(not p.language and not p.auto_ready for p in self.pages)
-        self.close(saved=True)
         self.on_saved(target, handled, kept, manual)
-
-    def close(self, saved=False):
-        self.win.destroy()
-        self.photo = None
-        self.pages = []
-        if not saved:
-            self.on_cancelled()
