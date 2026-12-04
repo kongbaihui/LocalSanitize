@@ -1,6 +1,7 @@
 """Prepare reviewable whole-document pixel redactions without publishing a file."""
 
 from dataclasses import replace
+from copy import copy
 
 from . import ocr
 from .engine import Document, ReviewError, detect
@@ -46,9 +47,10 @@ def _cover_preview_residuals(page, languages, terms, progress, index):
 
 def prepare_pages(originals, language, words, progress):
     # Work on copies so cancellation and exceptions cannot replace a user's decisions.
-    pages = [replace(p, reviewed=False, auto_ready=False, bulk_note="", ocr_review_boxes=(),
-                     regions=[replace(r) for r in p.regions if r.origin not in ("全文同文", "OCR 补遮") or r.decided])
-             for p in originals]
+    pages = [copy(p) for p in originals]
+    for page in pages:
+        page.invalidate()
+        page.regions = [replace(r) for r in page.regions if r.origin not in ("全文同文", "OCR 补遮") or r.decided]
     problems = [[] for _ in pages]
     ner_counts = [None] * len(pages)
     for first in range(0, len(pages), 8):

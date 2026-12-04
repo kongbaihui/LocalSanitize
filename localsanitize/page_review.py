@@ -1,5 +1,6 @@
 """Pixel review workspace shared by photographs, scans and PDF pages."""
 
+from concurrent.futures import CancelledError
 from math import ceil, floor
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -393,6 +394,8 @@ class PageReview:
         ui.run_task(self.frame, "全文一键脱敏", work, finished)
 
     def save(self):
+        if self.bulk_running:
+            return
         if not all(p.ready for p in self.pages):
             raise ReviewError("仍有待复核页面，请先运行全文一键脱敏或确认待复核页。")
         folder = filedialog.askdirectory(parent=self.frame.winfo_toplevel(), mustexist=True, title="选择本机非同步目录")
@@ -403,8 +406,18 @@ class PageReview:
                                       "副本只保留页面像素。PDF 的文字层、表单、附件、链接及元数据将移除。"
                                       "单帧图像导出 PNG，多页内容导出图像 PDF。已选 OCR 原值将使用本次识别语言逐页复查。请确认目录未同步或共享。", parent=self.frame.winfo_toplevel()):
             return
+        self.bulk_running = True
+        def work(progress):
+            return export_pages(self.source, self.pages, folder, progress=progress)
+        ui.run_task(self.frame, "复检并导出", work, self.export_finished)
+
+    def export_finished(self, job, _cancelled):
+        self.bulk_running = False
         try:
-            target = export_pages(self.source, self.pages, folder)
+            target = job.result()
+        except CancelledError:
+            self.status.set("已取消导出，保留当前复核决定。")
+            return
         except (UncoveredGlyphs, UncoveredOCR) as exc:
             self.on_failed()
             self.show_uncovered(exc.page_index, exc.boxes, from_ocr=isinstance(exc, UncoveredOCR))

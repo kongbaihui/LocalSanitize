@@ -1,10 +1,14 @@
 """Render pages to RGB, redact pixels, and publish only newly encoded content."""
 
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
-from contextlib import closing
+from contextlib import closing, contextmanager
+from functools import lru_cache, partial
 from io import BytesIO
 from math import ceil
 from pathlib import Path
+from threading import RLock
+from zlib import compress
 
 from . import ocr
 from .engine import Document, ReviewError, detect, literal_occurrences, local_path, publish
@@ -12,6 +16,9 @@ from .field_rules import ocr_fields
 
 EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp", ".gif")
 MAX_PIXELS = 40_000_000
+MAX_PAGES = 2000
+MAX_COMPRESSED_PIXELS = 128 * 1024 * 1024
+_PDF_LOCK = RLock()  # The UI may redraw a page while the batch worker is rendering another.
 
 
 class PageCheckError(ReviewError):
@@ -62,8 +69,13 @@ class Region:
 
 
 @dataclass
-class Page:
-    image: object
+class _RasterInput:
+    """Keep Page(image=...) usable with both in-memory pixels and a deferred loader."""
+    image: object = field(repr=False)
+
+
+@dataclass
+class Page(_RasterInput):
     regions: list[Region] = field(default_factory=list)
     language: str = ""
     reviewed: bool = False
@@ -74,6 +86,14 @@ class Page:
     auto_ready: bool = False
     bulk_note: str = ""
     ocr_review_boxes: tuple = ()
+
+    @property
+    def image(self):
+        return self._raster() if callable(self._raster) else self._raster
+
+    @image.setter
+    def image(self, raster):
+        self._raster = raster
 
     @property
     def ready(self):
@@ -185,98 +205,165 @@ class Page:
         return visible
 
 
-def _budget(width, height, count, total):
-    total += width * height
-    if min(width, height) < 1 or total > MAX_PIXELS or count > 150:
-        raise ReviewError("文件超出单次复核上限（150 页、总计 4000 万像素）。")
-    return total
+def _check_size(width, height, index):
+    if min(width, height) < 1:
+        raise ReviewError(f"第 {index+1} 页尺寸无效。")
+    if width * height > MAX_PIXELS:
+        raise ReviewError(f"第 {index+1} 页为 {width} × {height} 像素，超过单页 4000 万像素上限。")
 
 
-def _render_pdf(data, scale, *, read_text=False):
+def _pdf_dimensions(page, scale, index):
+    w, h = page.get_size()
+    width, height = ceil(w * scale), ceil(h * scale)
+    _check_size(width, height, index)
+    return width, height
+
+
+def _render_page(page, scale, index):
+    _pdf_dimensions(page, scale, index)
+    with closing(page.render(scale=scale, draw_annots=True)) as bitmap:
+        return bitmap.to_pil().convert("RGB")
+
+
+@contextmanager
+def _pdf_document(data):
     import pypdfium2 as pdfium
+    with _PDF_LOCK:
+        pdf = pdfium.PdfDocument(data)
+    try:
+        yield pdf
+    finally:
+        with _PDF_LOCK:
+            pdf.close()
+
+
+def _open_pdf(data, scale, progress):
+    import pypdfium2 as pdfium
+
+    # Every page refers to the same immutable input, even if the original is later replaced.
+    @lru_cache(maxsize=1)
+    def pixels(index):
+        try:
+            with _PDF_LOCK, pdfium.PdfDocument(data) as pdf, closing(pdf[index]) as page:
+                return _render_page(page, scale, index)
+        except pdfium.PdfiumError:
+            raise ReviewError(f"第 {index+1} 页渲染失败，请检查 PDF 完整性。") from None
+
     pages = []
-    total = 0
     characters = 0
-    with pdfium.PdfDocument(data) as pdf:
-        if pdfium.raw.FPDF_GetSecurityHandlerRevision(pdf) >= 0:
-            raise ReviewError("加密 PDF 无法完整复核，请选择未加密的本地副本。")
-        for i in range(len(pdf)):
-            with closing(pdf[i]) as page:
-                w, h = page.get_size()
-                total = _budget(ceil(w * scale), ceil(h * scale), i + 1, total)
-                with closing(page.render(scale=scale, draw_annots=True)) as bitmap:
-                    review = Page(bitmap.to_pil().convert("RGB"))
-                    if read_text:
-                        review.has_images = next(page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]), None) is not None
-                        with closing(page.get_textpage()) as textpage:
-                            count = textpage.count_chars()
-                            characters += count
-                            if characters > 200_000:
-                                raise ReviewError("PDF 文字超过 20 万字符，无法逐字定位。")
-                            converter = bitmap.get_posconv(page)
-                            chars = []
-                            for j in range(count):
-                                code = pdfium.raw.FPDFText_GetUnicode(textpage, j)
-                                char = chr(code) if 0 < code <= 0x10ffff and not 0xd800 <= code <= 0xdfff else "�"
-                                chars.append(char)
-                                box = None
-                                if not char.isspace():
-                                    l, b, r, t = textpage.get_charbox(j)
-                                    x, y = converter.to_bitmap(l, b)
-                                    a, z = converter.to_bitmap(r, t)
-                                    rect = (max(0,min(x,a)-2), max(0,min(y,z)-2),
-                                            min(bitmap.width,max(x,a)+2), min(bitmap.height,max(y,z)+2))
-                                    if rect[0] < rect[2] and rect[1] < rect[3]:
-                                        box = rect
-                                review.glyphs.append(box)
-                            review.text = "".join(chars)
-                            review.match_text()
-                    pages.append(review)
+    with _pdf_document(data) as pdf:
+        with _PDF_LOCK:
+            if pdfium.raw.FPDF_GetSecurityHandlerRevision(pdf) >= 0:
+                raise ReviewError("加密 PDF 无法完整复核，请选择未加密的本地副本。")
+            total = len(pdf)
+        if total > MAX_PAGES:
+            raise ReviewError(f"PDF 共 {total} 页，超过单文件 {MAX_PAGES} 页上限。")
+        for i in range(total):
+            if progress:
+                progress(f"读取 PDF 文字层 · 第 {i+1}/{total} 页")
+            with _PDF_LOCK, closing(pdf[i]) as page:
+                width, height = _pdf_dimensions(page, scale, i)
+                review = Page(partial(pixels, i))
+                review.has_images = next(page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]), None) is not None
+                with closing(page.get_textpage()) as textpage:
+                    count = textpage.count_chars()
+                    characters += count
+                    if characters > 200_000:
+                        raise ReviewError(f"读取到第 {i+1} 页时，PDF 文字超过 20 万字符，无法逐字定位。")
+                    # Same origin, size and rotation as an uncropped page.render(scale=scale).
+                    converter = pdfium.PdfPosConv(page, (0, 0, width, height, 0))
+                    chars = []
+                    for j in range(count):
+                        code = pdfium.raw.FPDFText_GetUnicode(textpage, j)
+                        char = chr(code) if 0 < code <= 0x10ffff and not 0xd800 <= code <= 0xdfff else "�"
+                        chars.append(char)
+                        box = None
+                        if not char.isspace():
+                            l, b, r, t = textpage.get_charbox(j)
+                            x, y = converter.to_bitmap(l, b)
+                            a, z = converter.to_bitmap(r, t)
+                            rect = (max(0,min(x,a)-2), max(0,min(y,z)-2),
+                                    min(width,max(x,a)+2), min(height,max(y,z)+2))
+                            if rect[0] < rect[2] and rect[1] < rect[3]:
+                                box = rect
+                        review.glyphs.append(box)
+                    review.text = "".join(chars)
+                    review.match_text()
+                pages.append(review)
     return pages
 
 
-def open_pages(path):
+def _open_frames(data, progress):
+    from PIL import Image, ImageOps
+    image = Image.open(BytesIO(data), formats=("PNG", "JPEG", "TIFF", "WEBP", "BMP", "GIF"))
+    lock = RLock()
+
+    @lru_cache(maxsize=1)
+    def pixels(index):
+        try:
+            with lock:
+                image.seek(index)
+                _check_size(*image.size, index)
+                rgba = ImageOps.exif_transpose(image).convert("RGBA")
+                clean = Image.new("RGB", rgba.size, "white")
+                clean.paste(rgba, mask=rgba.getchannel("A"))
+                return clean
+        except (EOFError, OSError):
+            raise ReviewError(f"第 {index+1} 帧解码失败，请检查图像完整性。") from None
+
+    pages = []
+    for i in range(MAX_PAGES + 1):
+        try:
+            image.seek(i)
+        except EOFError:
+            break
+        if i == MAX_PAGES:
+            raise ReviewError(f"图像超过单文件 {MAX_PAGES} 帧上限。")
+        _check_size(*image.size, i)
+        if progress:
+            progress(f"读取图像 · 第 {i+1} 帧")
+        pages.append(Page(partial(pixels, i)))
+    return pages
+
+
+def open_pages(path, *, progress=None):
     path = local_path(path)
-    if path.stat().st_size > 64 * 1024 * 1024:
-        raise ReviewError("图像与 PDF 单文件上限为 64 MiB。")
     try:
-        from PIL import Image, ImageOps
-        if path.suffix.lower() == ".pdf":
-            pages = _render_pdf(path.read_bytes(), 2, read_text=True)
-        else:
-            pages = []
-            total = 0
-            with Image.open(path, formats=("PNG", "JPEG", "TIFF", "WEBP", "BMP", "GIF")) as image:
-                for i in range(getattr(image, "n_frames", 1)):
-                    image.seek(i)
-                    total = _budget(*image.size, i + 1, total)
-                    rgba = ImageOps.exif_transpose(image).convert("RGBA")
-                    # Composite transparency before export to discard invisible RGB.
-                    clean = Image.new("RGB", rgba.size, "white")
-                    clean.paste(rgba, mask=rgba.getchannel("A"))
-                    pages.append(Page(clean))
+        from PIL import Image
+        with path.open("rb") as source:
+            data = source.read(64 * 1024 * 1024 + 1)
+        if len(data) > 64 * 1024 * 1024:
+            raise ReviewError("图像与 PDF 单文件上限为 64 MiB。")
+        pages = _open_pdf(data, 2, progress) if path.suffix.lower() == ".pdf" else _open_frames(data, progress)
         if not pages:
             raise ReviewError("文件没有可显示的页面。")
         return pages
     except ImportError:
         raise ReviewError("缺少图像或 PDF 组件，请按 README 准备离线环境。") from None
-    except ReviewError:
+    except (ReviewError, CancelledError):
         raise
+    except Image.DecompressionBombError:
+        raise ReviewError("图像解码尺寸超过单页 4000 万像素上限。") from None
     except Exception:
         raise ReviewError("图像或 PDF 解析失败，请检查格式、密码和文件完整性。") from None
 
 
 def _pdf_bytes(images):
     from pypdf import PdfWriter
-    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject, StreamObject
     writer = PdfWriter()
     writer.metadata = None
-    for image in images:
+    compressed_size = 0
+    for index, image in enumerate(images, 1):
         width, height = image.size
         page = writer.add_blank_page(width / 2, height / 2)
-        pixels = DecodedStreamObject()
-        pixels.set_data(image.tobytes())
-        stream = pixels.flate_encode()
+        encoded = compress(image.tobytes())
+        compressed_size += len(encoded)
+        if compressed_size > MAX_COMPRESSED_PIXELS:
+            raise ReviewError(f"编码到第 {index} 页时，副本的压缩图像数据超过 128 MiB。请使用较小的分卷副本重试。")
+        stream = StreamObject()
+        stream.set_data(encoded)
+        stream[NameObject("/Filter")] = NameObject("/FlateDecode")
         stream.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
                        NameObject("/Width"): NumberObject(width), NameObject("/Height"): NumberObject(height),
                        NameObject("/ColorSpace"): NameObject("/DeviceRGB"), NameObject("/BitsPerComponent"): NumberObject(8)})
@@ -290,18 +377,40 @@ def _pdf_bytes(images):
     return buf.getvalue()
 
 
-def export_pages(source, pages, folder):
-    from PIL import Image
+def _saved_images(saved, use_pdf, count):
+    if use_pdf:
+        with _pdf_document(saved) as pdf:
+            with _PDF_LOCK:
+                if len(pdf) != count:
+                    raise ReviewError("PDF 渲染页数与原件不一致。")
+            for index in range(count):
+                with _PDF_LOCK, closing(pdf[index]) as page:
+                    image = _render_page(page, 2, index)
+                yield image
+    else:
+        from PIL import Image
+        with Image.open(BytesIO(saved)) as result:
+            if result.format != "PNG" or result.n_frames != 1 or result.info:
+                raise ReviewError("图像结构或元数据复检失败。")
+            yield result
+
+
+def export_pages(source, pages, folder, *, progress=None):
+    from PIL import ImageChops
     source = Path(source)
     if not pages or not all(p.ready for p in pages):
         raise ReviewError("仍有待复核页面，请先运行全文一键脱敏或确认待复核页。")
-    images = [p.preview() for p in pages]
     use_pdf = source.suffix.lower() == ".pdf" or len(pages) > 1
     if use_pdf:
-        data = _pdf_bytes(images)
+        def previews():
+            for i, page in enumerate(pages, 1):
+                if progress:
+                    progress(f"生成副本 · 第 {i}/{len(pages)} 页")
+                yield page.preview()
+        data = _pdf_bytes(previews())
     else:
         buf = BytesIO()
-        images[0].save(buf, format="PNG")
+        pages[0].preview().save(buf, format="PNG")
         data = buf.getvalue()
     native_terms = selected_terms(pages)
     terms = ocr_targets(pages, native_terms)
@@ -316,26 +425,25 @@ def export_pages(source, pages, folder):
             for page in pdf.pages:
                 if page.extract_text() or "/Annots" in page or len(page.images) != 1:
                     raise ReviewError("PDF 检出额外内容层。")
-            decoded = [p.image for p in _render_pdf(saved, 2)]
-        else:
-            with Image.open(BytesIO(saved)) as result:
-                if result.format != "PNG" or result.n_frames != 1 or result.info:
-                    raise ReviewError("图像结构或元数据复检失败。")
-                decoded = [result.copy()]
-        for i, (actual, expected, page) in enumerate(zip(decoded, images, pages, strict=True), 1):
-            if actual.size != expected.size or actual.tobytes() != expected.tobytes():
-                raise ReviewError(f"第 {i} 页像素复检失败。")
-            uncovered, missing = page.check_text_coverage(actual, native_terms)
-            if uncovered:
-                raise UncoveredGlyphs(i - 1, uncovered)
-            if missing and page.auto_ready:
-                raise PageCheckError(i - 1, "有已选文字缺少字框，请在原图检查并补选。")
-            # A value selected on one page can also occur on an unscanned page.
-            languages = scan_languages if terms else ([page.language] if page.language else [])
-            try:
-                boxes = ocr.residual_boxes(actual, languages, terms)
-            except ReviewError as exc:
-                raise PageCheckError(i - 1, f"导出复检未完成。{exc}") from None
-            if boxes:
-                raise UncoveredOCR(i - 1, boxes)
+        with closing(_saved_images(saved, use_pdf, len(pages))) as decoded:
+            for i, (actual, page) in enumerate(zip(decoded, pages, strict=True), 1):
+                if progress:
+                    progress(f"复检副本 · 第 {i}/{len(pages)} 页")
+                expected = page.preview()
+                if actual.size != expected.size or actual.mode != expected.mode or ImageChops.difference(actual, expected).getbbox():
+                    raise ReviewError(f"第 {i} 页像素复检失败。")
+                uncovered, missing = page.check_text_coverage(actual, native_terms)
+                if uncovered:
+                    raise UncoveredGlyphs(i - 1, uncovered)
+                if missing and page.auto_ready:
+                    raise PageCheckError(i - 1, "有已选文字缺少字框，请在原图检查并补选。")
+                languages = scan_languages if terms else ([page.language] if page.language else [])
+                try:
+                    boxes = ocr.residual_boxes(actual, languages, terms)
+                except ReviewError as exc:
+                    raise PageCheckError(i - 1, f"导出复检未完成。{exc}") from None
+                if boxes:
+                    raise UncoveredOCR(i - 1, boxes)
+        if progress:
+            progress("复检通过，正在保存副本")
     return publish(data, ".pdf" if use_pdf else ".png", folder, source, verify)

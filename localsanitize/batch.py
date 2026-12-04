@@ -40,7 +40,7 @@ def process_item(item, folder, replacement, language, progress, *, pages=None, w
     if pages is None and text_review is None:
         try:
             if media:
-                pages = open_pages(item.path)
+                pages = open_pages(item.path, progress=progress)
             else:
                 doc = Document.open(item.path)
         except ReviewError as exc:
@@ -55,7 +55,7 @@ def process_item(item, folder, replacement, language, progress, *, pages=None, w
             if not page.ready:
                 return replace(item, state="待复核", page_index=n, note=f"第 {n+1} 页：{page.bulk_note}")
         progress(f"复检并导出 {total} 页")
-        export_pages(item.path, pages, folder)
+        export_pages(item.path, pages, folder, progress=progress)
         return replace(item, state="已导出", handled=sum(r.selected for p in pages for r in p.regions),
                        kept=sum(r.candidate and not r.selected for p in pages for r in p.regions),
                        note="", page_index=None)
