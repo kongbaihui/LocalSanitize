@@ -6,7 +6,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import ocr, ui
 from .engine import ReviewError, read_utf8
-from .media import Region, export_pages
+from .media import Region, UncoveredGlyphs, export_pages, selected_terms
 
 
 class PageReview:
@@ -28,6 +28,7 @@ class PageReview:
         self.status = tk.StringVar()
         self.show_all = tk.BooleanVar()
         self.visible = []
+        self.uncovered = []
         self.drag = None
         self.photo = None
         self.win.protocol("WM_DELETE_WINDOW", self.close)
@@ -97,6 +98,7 @@ class PageReview:
         self.win.bind("<Control-z>", self.undo_box)
         self.remove_button = ttk.Button(side, text="移除手工框", command=self.remove_selected_boxes)
         self.remove_button.pack(side="bottom", fill="x", before=results)
+        self.cover_button = ttk.Button(side, text="补遮本页提示位置", command=self.cover_uncovered)
         ttk.Button(side, text="切换遮除 / 保留", command=self.toggle).pack(side="bottom", fill="x", before=results)
         status = ttk.Label(self.win, textvariable=self.status, style="Quiet.TLabel", padding=10)
         status.pack(side="bottom", fill="x", before=body)
@@ -113,12 +115,14 @@ class PageReview:
         compare_page(self.win, self.page, self.selector.current() + 1)
 
     def update_selector(self, index):
-        self.selector.configure(values=[f"第 {i} 页 · {'已确认' if p.reviewed else '待复核'}"
+        self.selector.configure(values=[f"第 {i} 页 · {'已人工确认' if p.reviewed else '待复核'}"
                                         for i, p in enumerate(self.pages, 1)])
         self.selector.current(index)
 
     def refresh(self):
         self.drag = None
+        self.uncovered = []
+        self.cover_button.pack_forget()
         self.ner_button.state(["!disabled" if self.page.text.strip() else "disabled"])
         self.update_selector(self.selector.current())
         self.listing.delete(0, "end")
@@ -179,6 +183,10 @@ class PageReview:
                 x, y, r, b = self.page.regions[self.visible[index]].box
                 self.canvas.create_rectangle(x*self.sx, y*self.sy, r*self.sx, b*self.sy,
                                              outline=ui.GREEN, width=3, tags="active_region")
+            for x, y, r, b in self.uncovered:
+                if x < right and r > left and y < bottom and b > top:
+                    self.canvas.create_rectangle(x*self.sx, y*self.sy, r*self.sx, b*self.sy,
+                                                 outline="#b52d34", width=3, tags="uncovered")
 
     def scroll(self, horizontal, *args):
         (self.canvas.xview if horizontal else self.canvas.yview)(*args)
@@ -298,12 +306,42 @@ class PageReview:
             "确认人工复核", "本页 OCR 未完成。已用原图逐项核对并补选全部需遮除区域吗？", parent=self.win
         ):
             return
+        if self.page.text:
+            terms = selected_terms(self.pages)
+            if terms:
+                boxes = self.page.uncovered_glyphs(self.page.preview(), terms)
+                if boxes:
+                    self.show_uncovered(self.selector.current(), boxes)
+                    return
         self.page.reviewed = True
         for i, page in enumerate(self.pages):
             if not page.reviewed:
                 self.update_selector(i)
                 break
         self.refresh()
+
+    def show_uncovered(self, index, boxes):
+        self.pages[index].reviewed = False
+        self.update_selector(index)
+        self.preview.set(False)
+        self.refresh()
+        self.uncovered = boxes
+        self.cover_button.pack(side="bottom", fill="x", before=self.remove_button)
+        self.win.update_idletasks()
+        x, y, r, b = boxes[0]
+        w, h = self.page.image.size
+        self.canvas.xview_moveto(max(0, ((x + r)/2 - self.canvas.winfo_width()/(2*self.sx))/w))
+        self.canvas.yview_moveto(max(0, ((y + b)/2 - self.canvas.winfo_height()/(2*self.sy))/h))
+        self.draw()
+        self.status.set(f"第 {index + 1} 页有 {len(boxes)} 个字框与已选文字相同，仍未完全遮盖（红框）。"
+                        "可补遮提示位置，也可调整原来的遮除决定，再确认本页。")
+
+    def cover_uncovered(self):
+        if self.uncovered:
+            self.page.regions.extend(Region(box, "手工补遮 · 同文") for box in self.uncovered)
+            self.page.reviewed = False
+            self.refresh()
+            self.status.set("已补遮提示位置。请查看副本预览，再确认本页。")
 
     def save(self):
         if not all(p.reviewed for p in self.pages):
@@ -316,6 +354,11 @@ class PageReview:
             return
         try:
             target = export_pages(self.source, self.pages, folder)
+        except UncoveredGlyphs as exc:
+            self.on_failed()
+            self.show_uncovered(exc.page_index, exc.boxes)
+            self.status.set("副本未导出。" + self.status.get())
+            return
         except (OSError, ReviewError):
             self.on_failed()
             self.status.set("副本未交付。请根据错误提示检查选区或输出目录，再次导出。")

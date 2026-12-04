@@ -7,11 +7,23 @@ from math import ceil
 from pathlib import Path
 
 from . import ocr
-from .engine import Document, ReviewError, detect, local_path, publish
+from .engine import Document, ReviewError, detect, literal_occurrences, local_path, publish
 from .field_rules import ocr_fields
 
 EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp", ".gif")
 MAX_PIXELS = 40_000_000
+
+
+class UncoveredGlyphs(ReviewError):
+    def __init__(self, page_index, boxes):
+        self.page_index = page_index
+        self.boxes = boxes
+        super().__init__(f"第 {page_index + 1} 页有 {len(boxes)} 个与已选文字匹配的字框未完全遮盖。")
+
+
+def selected_terms(pages):
+    return {term for page in pages for region in page.regions if region.selected
+            for term in region.terms if term}
 
 
 @dataclass
@@ -115,6 +127,16 @@ class Page:
                     raise ReviewError("有选区超出本页，请重新框选。")
                 image.paste((0, 0, 0), region.box)
         return image
+
+    def uncovered_glyphs(self, image, terms):
+        """Check each distinct matching glyph against the supplied RGB pixels."""
+        boxes = set()
+        for term in terms:
+            for start, end in literal_occurrences(self.text, term):
+                boxes.update(self.glyphs[start:end])
+        boxes.discard(None)
+        visible = (box for box in boxes if image.crop(box).getbbox() is not None)
+        return sorted(visible, key=lambda b: (b[1], b[0], b[3], b[2]))
 
 
 def _budget(width, height, count, total):
@@ -238,7 +260,7 @@ def export_pages(source, pages, folder):
         return "".join(text.casefold().split())
     terms = {compact(term) for p in pages for r in p.regions if r.selected
              for term in (*r.terms, *((r.label,) if r.origin == "OCR" and r.decided else ())) if term}
-    native_terms = {term for p in pages for r in p.regions if r.selected for term in r.terms}
+    native_terms = selected_terms(pages)
     scan_languages = {p.language for p in pages if p.language}
 
     def verify(saved):
@@ -259,13 +281,9 @@ def export_pages(source, pages, folder):
         for i, (actual, expected, page) in enumerate(zip(decoded, images, pages, strict=True), 1):
             if actual.size != expected.size or actual.tobytes() != expected.tobytes():
                 raise ReviewError(f"第 {i} 页像素复检失败。")
-            for term in native_terms:
-                start = page.text.find(term)
-                while start >= 0:
-                    for box in page.glyphs[start:start+len(term)]:
-                        if box and actual.crop(box).getbbox() is not None:
-                            raise ReviewError(f"第 {i} 页仍有选中文字的未遮除字形。")
-                    start = page.text.find(term, start+1)
+            uncovered = page.uncovered_glyphs(actual, native_terms)
+            if uncovered:
+                raise UncoveredGlyphs(i - 1, uncovered)
             # A value selected on one page can also occur on an unscanned page.
             for language in (scan_languages if terms else ([page.language] if page.language else [])):
                 try:
