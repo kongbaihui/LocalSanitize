@@ -1,16 +1,44 @@
 """Windows OCR reads pixels in memory and uses only installed language packs."""
 
+from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from math import ceil, cos, floor, radians, sin
 
-from .engine import ReviewError
+from .engine import ReviewError, literal_occurrences
 
 
 @dataclass(frozen=True)
 class Word:
     text: str
     box: tuple[int, int, int, int]
+
+
+def compact(text):
+    return "".join(text.casefold().split())
+
+
+def matching_words(labels, terms):
+    """Map normalized text matches back to slices of the original OCR words."""
+    tokens = [compact(label) for label in labels]
+    text = "".join(tokens)
+    ends = []
+    offset = 0
+    for token in tokens:
+        offset += len(token)
+        ends.append(offset)
+    for term in terms:
+        for start, end in literal_occurrences(text, term):
+            yield term, bisect_right(ends, start), bisect_left(ends, end) + 1
+
+
+def residual_boxes(image, scan_languages, terms):
+    boxes = set()
+    for language in sorted(scan_languages):
+        words = [word for line in recognize(image, language) for word in line]
+        for _, start, end in matching_words((w.text for w in words), terms):
+            boxes.update(w.box for w in words[start:end])
+    return sorted(boxes, key=lambda b: (b[1], b[0], b[3], b[2]))
 
 
 def languages():

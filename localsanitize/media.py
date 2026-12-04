@@ -26,9 +26,24 @@ class UncoveredGlyphs(PageCheckError):
         super().__init__(page_index, f"有 {len(boxes)} 个与已选文字匹配的字框未完全遮盖。")
 
 
+class UncoveredOCR(PageCheckError):
+    def __init__(self, page_index, boxes):
+        self.boxes = boxes
+        super().__init__(page_index, f" OCR 复检仍有 {len(boxes)} 个词框匹配已选文字。")
+
+
 def selected_terms(pages):
     return {term for page in pages for region in page.regions if region.selected
             for term in region.terms if term}
+
+
+def ocr_terms(pages, native_terms):
+    return native_terms | {r.label for p in pages for r in p.regions
+                           if r.origin == "OCR" and r.selected and r.decided and r.label}
+
+
+def ocr_targets(pages, native_terms):
+    return {ocr.compact(t) for t in ocr_terms(pages, native_terms) if t.strip()}
 
 
 @dataclass
@@ -58,6 +73,7 @@ class Page:
     has_images: bool = False
     auto_ready: bool = False
     bulk_note: str = ""
+    ocr_review_boxes: tuple = ()
 
     @property
     def ready(self):
@@ -66,6 +82,7 @@ class Page:
     def invalidate(self):
         self.reviewed = self.auto_ready = False
         self.bulk_note = ""
+        self.ocr_review_boxes = ()
 
     def match_text(self, words=()):
         hits = detect(Document({"正文": self.text}, ".txt", False), words)["正文"]
@@ -286,11 +303,8 @@ def export_pages(source, pages, folder):
         buf = BytesIO()
         images[0].save(buf, format="PNG")
         data = buf.getvalue()
-    def compact(text):
-        return "".join(text.casefold().split())
-    terms = {compact(term) for p in pages for r in p.regions if r.selected
-             for term in (*r.terms, *((r.label,) if r.origin == "OCR" and r.decided else ())) if term}
     native_terms = selected_terms(pages)
+    terms = ocr_targets(pages, native_terms)
     scan_languages = {p.language for p in pages if p.language}
 
     def verify(saved):
@@ -317,12 +331,11 @@ def export_pages(source, pages, folder):
             if missing and page.auto_ready:
                 raise PageCheckError(i - 1, "有已选文字缺少字框，请在原图检查并补选。")
             # A value selected on one page can also occur on an unscanned page.
-            for language in (scan_languages if terms else ([page.language] if page.language else [])):
-                try:
-                    lines = ocr.recognize(actual, language)
-                except ReviewError as exc:
-                    raise PageCheckError(i - 1, f"导出复检未完成。{exc}") from None
-                text = compact(" ".join(word.text for line in lines for word in line))
-                if any(term in text for term in terms):
-                    raise PageCheckError(i - 1, " OCR 复检仍有已选文字。")
+            languages = scan_languages if terms else ([page.language] if page.language else [])
+            try:
+                boxes = ocr.residual_boxes(actual, languages, terms)
+            except ReviewError as exc:
+                raise PageCheckError(i - 1, f"导出复检未完成。{exc}") from None
+            if boxes:
+                raise UncoveredOCR(i - 1, boxes)
     return publish(data, ".pdf" if use_pdf else ".png", folder, source, verify)

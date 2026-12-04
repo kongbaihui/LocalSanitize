@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import ocr, ui
 from .engine import ReviewError, read_utf8
-from .media import PageCheckError, Region, UncoveredGlyphs, export_pages, selected_terms
+from .media import PageCheckError, Region, UncoveredGlyphs, UncoveredOCR, export_pages, ocr_targets, selected_terms
 
 
 class PageReview:
@@ -127,8 +127,11 @@ class PageReview:
 
     def refresh(self):
         self.drag = None
-        self.uncovered = []
-        self.cover_button.pack_forget()
+        self.uncovered = self.page.ocr_review_boxes
+        if self.uncovered:
+            self.cover_button.pack(side="bottom", fill="x", before=self.remove_button)
+        else:
+            self.cover_button.pack_forget()
         self.ner_button.state(["!disabled" if self.page.text.strip() else "disabled"])
         self.update_selector(self.selector.current())
         self.listing.delete(0, "end")
@@ -151,6 +154,8 @@ class PageReview:
             scan += "。有词框同时包含字段值和其他文字，请在原图框选所需部分"
         if self.page.bulk_note:
             self.status.set(f"{scan}。{self.page.bulk_note}。")
+        elif self.uncovered:
+            self.status.set("OCR 仍匹配已选文字。请核对红框，或点击「补遮本页提示位置」。")
         else:
             self.status.set(f"{scan}。在原图拖动补选区域，检查签名、人脸及二维码后确认本页。")
         self.draw()
@@ -307,6 +312,14 @@ class PageReview:
         self.refresh()
 
     def confirm(self):
+        if self.page.ocr_review_boxes:
+            terms = ocr_targets(self.pages, selected_terms(self.pages))
+            languages = {p.language for p in self.pages if p.language}
+            if terms:
+                boxes = ocr.residual_boxes(self.page.preview(), languages, terms)
+                if boxes:
+                    self.show_uncovered(self.selector.current(), boxes, from_ocr=True)
+                    return
         if any(r.partial_word and not r.decided for r in self.page.regions) and not messagebox.askokcancel(
             "确认混合词框", "有 OCR 词框同时包含敏感值和其他文字。已在原图补选敏感部分，或决定保留吗？", parent=self.win
         ):
@@ -330,8 +343,10 @@ class PageReview:
                 break
         self.refresh()
 
-    def show_uncovered(self, index, boxes):
+    def show_uncovered(self, index, boxes, *, from_ocr=False):
         self.pages[index].invalidate()
+        if from_ocr:
+            self.pages[index].ocr_review_boxes = tuple(boxes)
         self.update_selector(index)
         self.preview.set(False)
         self.refresh()
@@ -343,7 +358,8 @@ class PageReview:
         self.canvas.xview_moveto(max(0, ((x + r)/2 - self.canvas.winfo_width()/(2*self.sx))/w))
         self.canvas.yview_moveto(max(0, ((y + b)/2 - self.canvas.winfo_height()/(2*self.sy))/h))
         self.draw()
-        self.status.set(f"第 {index + 1} 页有 {len(boxes)} 个字框与已选文字相同，仍未完全遮盖（红框）。"
+        source = "OCR 词框" if from_ocr else "字框"
+        self.status.set(f"第 {index + 1} 页有 {len(boxes)} 个{source}匹配已选文字，位置已标红。"
                         "可补遮提示位置，也可调整原来的遮除决定，再确认本页。")
 
     def cover_uncovered(self):
@@ -430,9 +446,9 @@ class PageReview:
             return
         try:
             target = export_pages(self.source, self.pages, folder)
-        except UncoveredGlyphs as exc:
+        except (UncoveredGlyphs, UncoveredOCR) as exc:
             self.on_failed()
-            self.show_uncovered(exc.page_index, exc.boxes)
+            self.show_uncovered(exc.page_index, exc.boxes, from_ocr=isinstance(exc, UncoveredOCR))
             self.status.set("副本未导出。" + self.status.get())
             return
         except PageCheckError as exc:

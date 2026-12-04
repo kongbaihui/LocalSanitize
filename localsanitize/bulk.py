@@ -1,13 +1,12 @@
 """Prepare reviewable whole-document pixel redactions without publishing a file."""
 
-from bisect import bisect_right
 from dataclasses import replace
 
 from . import ocr
-from .engine import Document, ReviewError, detect, literal_occurrences
+from .engine import Document, ReviewError, detect
 from .entities import entities
 from .field_rules import ocr_fields
-from .media import Region, selected_terms
+from .media import Region, ocr_targets, ocr_terms, selected_terms
 
 
 def _overlaps(box, others):
@@ -16,37 +15,39 @@ def _overlaps(box, others):
 
 
 def _repeat_ocr(page, terms, kept):
-    # Use the same case/whitespace normalization as the independent export OCR check.
     words = [r for r in page.regions if r.origin == "OCR"]
-    tokens = ["".join(r.label.casefold().split()) for r in words]
-    text = "".join(tokens)
-    ends = []
-    offset = 0
-    for token in tokens:
-        offset += len(token)
-        ends.append(offset)
     conflict = False
-    for term, original in terms.items():
-        for start, end in literal_occurrences(text, term):
-            i = bisect_right(ends, start)
-            while i < len(words):
-                region = words[i]
-                if _overlaps(region.box, kept):
-                    conflict = True
-                else:
-                    region.selected = True
-                    if original not in region.terms:
-                        region.terms += (original,)
-                if ends[i] >= end:
-                    break
-                i += 1
+    for term, start, end in ocr.matching_words((r.label for r in words), terms):
+        for region in words[start:end]:
+            if _overlaps(region.box, kept):
+                conflict = True
+            else:
+                region.selected = True
+                if terms[term] not in region.terms:
+                    region.terms += (terms[term],)
     return conflict
+
+
+def _cover_preview_residuals(page, languages, terms, progress, index):
+    kept = [r.box for r in page.regions if r.decided and not r.selected]
+    # Re-reading masked pixels can change segmentation. Always check the last repair.
+    for attempt in range(4):
+        progress(index, "复查遮盖后的页面")
+        image = page.preview()
+        boxes = ocr.residual_boxes(image, languages, terms)
+        if not boxes:
+            return
+        fixable = [box for box in boxes if not _overlaps(box, kept) and image.crop(box).getbbox()]
+        if not fixable or attempt == 3:
+            page.ocr_review_boxes = tuple(boxes)
+            raise ReviewError("OCR 仍匹配已选文字，请核对红框及保留决定")
+        page.regions.extend(Region(box, "OCR 复检补遮", origin="OCR 补遮") for box in fixable)
 
 
 def prepare_pages(originals, language, words, progress):
     # Work on copies so cancellation and exceptions cannot replace a user's decisions.
-    pages = [replace(p, reviewed=False, auto_ready=False, bulk_note="",
-                     regions=[replace(r) for r in p.regions if r.origin != "全文同文" or r.decided])
+    pages = [replace(p, reviewed=False, auto_ready=False, bulk_note="", ocr_review_boxes=(),
+                     regions=[replace(r) for r in p.regions if r.origin not in ("全文同文", "OCR 补遮") or r.decided])
              for p in originals]
     problems = [[] for _ in pages]
     ner_counts = [None] * len(pages)
@@ -134,9 +135,8 @@ def prepare_pages(originals, language, words, progress):
                         r.selected = False
                     problems[i].append("选区与已保留的区域重叠")
 
-    terms = selected_terms(pages) | {r.label for p in pages for r in p.regions
-                                    if r.origin == "OCR" and r.selected and r.decided and r.label}
-    compact = {"".join(t.casefold().split()): t for t in sorted(terms) if t.strip()}
+    terms = ocr_terms(pages, selected_terms(pages))
+    compact = {ocr.compact(t): t for t in sorted(terms) if t.strip()}
     for i, page in enumerate(pages):
         progress(i, "检查全文件重复文字")
         kept = [r.box for r in page.regions if r.decided and not r.selected]
@@ -152,6 +152,15 @@ def prepare_pages(originals, language, words, progress):
                     page.regions.append(Region(box, "全文同文", origin="全文同文"))
         if conflict:
             problems[i].append("已保留的位置含有其他选区正在遮除的文字")
+
+    languages = {p.language for p in pages if p.language}
+    targets = ocr_targets(pages, selected_terms(pages))
+    for i, page in enumerate(pages):
+        if languages and targets and not problems[i]:
+            try:
+                _cover_preview_residuals(page, languages, targets, progress, i)
+            except ReviewError as exc:
+                problems[i].append(str(exc))
         note = "NER 未完成" if ner_counts[i] is None else f"Jiagu NER 已运行，找到 {ner_counts[i]} 处候选"
         page.bulk_note = "。".join(dict.fromkeys([note, *problems[i]]))
         page.auto_ready = not problems[i] and ner_counts[i] is not None
